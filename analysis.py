@@ -10,7 +10,7 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 # Tried in order; the lite model has its own capacity, so it often works when the main one is busy
 GEMINI_MODELS = os.environ.get("GEMINI_MODELS", "gemini-flash-latest,gemini-flash-lite-latest").split(",")
 BUSY_WAITS = (10, 30)  # seconds to wait before retrying a busy model (HTTP 429/503)
-PROMPT_VERSION = 4   # bump after changing the prompt or schema: older summaries count as stale
+PROMPT_VERSION = 5   # bump after changing the prompt or schema: older summaries count as stale
 
 TAGS = []  # removed: the owner's own topics
 
@@ -23,6 +23,8 @@ SCHEMA = {
     "type": "object",
     "properties": {
         "core_claim": {"type": "string", "maxLength": 400},
+        "key_argument": items(3, chars=250),
+        "would_change_view": items(3),
         "data_cited": items(8),
         "tickers_markets": items(10, chars=40),
         "predictions": items(8),
@@ -30,7 +32,7 @@ SCHEMA = {
         "unsourced_claims": items(3),
         "tags": {"type": "array", "items": {"enum": TAGS}, "maxItems": 5},
     },
-    "required": ["core_claim", "data_cited", "tickers_markets", "predictions",
+    "required": ["core_claim", "key_argument", "would_change_view", "data_cited", "tickers_markets", "predictions",
                  "speaker_actions", "unsourced_claims", "tags"],
 }
 
@@ -92,6 +94,8 @@ def to_text(v, s):
     return "\n".join([
         f"{v['channel']} | {v['upload_date']} | {v['title']}",
         f"Core claim: {s.get('core_claim') or 'unclear'}",
+        f"Key argument: {items('key_argument')}",
+        f"Would change their view: {items('would_change_view')}",
         f"Data cited: {items('data_cited')}",
         f"Names: {items('tickers_markets')}",
         f"Prediction + timeframe: {items('predictions')}",
