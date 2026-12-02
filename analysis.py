@@ -10,7 +10,7 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 # Tried in order; the lite model has its own capacity, so it often works when the main one is busy
 GEMINI_MODELS = os.environ.get("GEMINI_MODELS", "gemini-flash-latest,gemini-flash-lite-latest").split(",")
 BUSY_WAITS = (10, 30)  # seconds to wait before retrying a busy model (HTTP 429/503)
-PROMPT_VERSION = 3   # bump after changing the prompt or schema: older summaries count as stale
+PROMPT_VERSION = 4   # bump after changing the prompt or schema: older summaries count as stale
 
 TAGS = []  # removed: the owner's own topics
 
