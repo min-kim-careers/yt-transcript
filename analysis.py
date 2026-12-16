@@ -10,9 +10,7 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 # Tried in order; the lite model has its own capacity, so it often works when the main one is busy
 GEMINI_MODELS = os.environ.get("GEMINI_MODELS", "gemini-flash-latest,gemini-flash-lite-latest").split(",")
 BUSY_WAITS = (10, 30)  # seconds to wait before retrying the whole list when every model is busy (HTTP 429/503)
-PROMPT_VERSION = 8   # bump after changing the prompt or schema: older summaries count as stale
-
-TAGS = []  # removed: the owner's own topics
+PROMPT_VERSION = 9   # bump after changing the prompt or schema: older summaries count as stale
 
 # The model must answer with exactly this JSON. The size limits keep answers short.
 def items(count, chars=200):
@@ -24,23 +22,19 @@ SCHEMA = {
     "properties": {
         "relevant": {"type": "boolean"},
         "relevance_reason": {"type": "string", "maxLength": 150},
-        "core_claim": {"type": "string", "maxLength": 400},
-        "key_argument": items(3, chars=250),
+        "speakers": items(4, chars=80),
+        "core_claim": {"type": "string", "maxLength": 300},
+        "calls": items(5, chars=350),
+        "evidence": items(5, chars=300),
+        "studies": items(2, chars=250),
+        "changed_view": {"type": "string", "maxLength": 250},
         "would_change_view": items(3),
-        "data_cited": items(8),
-        "tickers_markets": items(10, chars=40),
-        "predictions": items(8),
-        "speaker_actions": items(8),
-        "unsourced_claims": items(3),
-        "tags": {"type": "array", "items": {"enum": TAGS}, "maxItems": 5},
     },
-    "required": ["relevant", "relevance_reason", "core_claim", "key_argument", "would_change_view", "data_cited", "tickers_markets", "predictions",
-                 "speaker_actions", "unsourced_claims", "tags"],
+    "required": ["relevant", "relevance_reason", "speakers", "core_claim", "calls", "evidence",
+                 "studies", "changed_view", "would_change_view"],
 }
 
-RULES = """(removed: the owner's own prompt)"""
-
-PROMPT = "You extract facts from a video transcript.\n\n" + RULES
+PROMPT = """(removed: the owner's own prompt)"""
 
 
 class Busy(Exception):
@@ -97,11 +91,12 @@ def to_text(v, s):
              f"Relevant: {'no' if s.get('relevant') is False else 'yes'} – {s.get('relevance_reason') or 'unclear'}"]
     if s.get("relevant") is False:
         return "\n".join(lines)
-    for label, key in [("Core claim", "core_claim"), ("Key argument", "key_argument"),
-                       ("Would change their view", "would_change_view"), ("Data cited", "data_cited"),
-                       ("Names", "tickers_markets"), ("Prediction + timeframe", "predictions"),
-                       ("Speaker's recommended action", "speaker_actions"), ("Claims with no source", "unsourced_claims"),
-                       ("Tags", "tags")]:
+    for label, key in [("Speakers", "speakers"), ("Core claim", "core_claim"), ("Calls", "calls"),
+                       ("Evidence", "evidence"), ("Studies", "studies"),
+                       ("Changed view", "changed_view"), ("Would change their view", "would_change_view"),
+                       # only in summaries made before PROMPT_VERSION 9
+                       ("Key argument", "key_argument"), ("Data cited", "data_cited"),
+                       ("Prediction + timeframe", "predictions"), ("Speaker's recommended action", "speaker_actions")]:
         val = s.get(key)
         text = "; ".join(val) if isinstance(val, list) else (val or "")
         if text:
