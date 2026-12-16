@@ -10,7 +10,7 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 # Tried in order; the lite model has its own capacity, so it often works when the main one is busy
 GEMINI_MODELS = os.environ.get("GEMINI_MODELS", "gemini-flash-latest,gemini-flash-lite-latest").split(",")
 BUSY_WAITS = (10, 30)  # seconds to wait before retrying the whole list when every model is busy (HTTP 429/503)
-PROMPT_VERSION = 9   # bump after changing the prompt or schema: older summaries count as stale
+PROMPT_VERSION = 10   # bump after changing the prompt or schema: older summaries count as stale
 
 # The model must answer with exactly this JSON. The size limits keep answers short.
 def items(count, chars=200):
@@ -26,12 +26,13 @@ SCHEMA = {
         "core_claim": {"type": "string", "maxLength": 300},
         "calls": items(5, chars=350),
         "evidence": items(5, chars=300),
+        "forecasts": items(3, chars=250),
         "studies": items(2, chars=250),
         "changed_view": {"type": "string", "maxLength": 250},
         "would_change_view": items(3),
     },
     "required": ["relevant", "relevance_reason", "speakers", "core_claim", "calls", "evidence",
-                 "studies", "changed_view", "would_change_view"],
+                 "forecasts", "studies", "changed_view", "would_change_view"],
 }
 
 PROMPT = """(removed: the owner's own prompt)"""
@@ -92,7 +93,8 @@ def to_text(v, s):
     if s.get("relevant") is False:
         return "\n".join(lines)
     for label, key in [("Speakers", "speakers"), ("Core claim", "core_claim"), ("Calls", "calls"),
-                       ("Evidence", "evidence"), ("Studies", "studies"),
+                       ("Evidence", "evidence"), ("Forecasts", "forecasts"),
+                       ("Studies", "studies"),
                        ("Changed view", "changed_view"), ("Would change their view", "would_change_view"),
                        # only in summaries made before PROMPT_VERSION 9
                        ("Key argument", "key_argument"), ("Data cited", "data_cited"),
