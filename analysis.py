@@ -2,40 +2,56 @@
 import json
 import os
 import time
+import tomllib
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 # Tried in order; the lite model has its own capacity, so it often works when the main one is busy
 GEMINI_MODELS = os.environ.get("GEMINI_MODELS", "gemini-flash-latest,gemini-flash-lite-latest").split(",")
 BUSY_WAITS = (10, 30)  # seconds to wait before retrying the whole list when every model is busy (HTTP 429/503)
-PROMPT_VERSION = 10   # bump after changing the prompt or schema: older summaries count as stale
 
-# The model must answer with exactly this JSON. The size limits keep answers short.
-def items(count, chars=200):
-    return {"type": "array", "items": {"type": "string", "maxLength": chars}, "maxItems": count}
+# What to extract is set in topic.toml, or your own topic.local.toml (kept out of git)
+HERE = Path(__file__).parent
+LOCAL_TOPIC = HERE / "topic.local.toml"
+TOPIC = tomllib.loads((LOCAL_TOPIC if LOCAL_TOPIC.exists() else HERE / "topic.toml").read_text(encoding="utf-8"))
+FIELDS = TOPIC["fields"]
+PROMPT_VERSION = TOPIC["version"]  # summaries made with another version count as stale
 
 
-SCHEMA = {
-    "type": "object",
-    "properties": {
-        "relevant": {"type": "boolean"},
-        "relevance_reason": {"type": "string", "maxLength": 150},
-        "speakers": items(4, chars=80),
-        "core_claim": {"type": "string", "maxLength": 300},
-        "calls": items(5, chars=350),
-        "evidence": items(5, chars=300),
-        "forecasts": items(3, chars=250),
-        "studies": items(2, chars=250),
-        "changed_view": {"type": "string", "maxLength": 250},
-        "would_change_view": items(3),
-    },
-    "required": ["relevant", "relevance_reason", "speakers", "core_claim", "calls", "evidence",
-                 "forecasts", "studies", "changed_view", "would_change_view"],
+def field_schema(field):
+    """A field with max is a list of texts, otherwise one text. The size limits keep answers short."""
+    text = {"type": "string", "maxLength": field["chars"]}
+    return {"type": "array", "items": text, "maxItems": field["max"]} if "max" in field else text
+
+
+# The model must answer with exactly this JSON
+PROPERTIES = {
+    "relevant": {"type": "boolean"},
+    "relevance_reason": {"type": "string", "maxLength": 150},
+    **{name: field_schema(field) for name, field in FIELDS.items()},
 }
+SCHEMA = {"type": "object", "properties": PROPERTIES, "required": list(PROPERTIES)}
 
-PROMPT = """(removed: the owner's own prompt)"""
+PROMPT = f"""{TOPIC["intro"]}
+
+The video's date, channel and title come before the transcript.
+
+Rules:
+- Only report what is said. No opinions or advice of your own.
+- Convert relative dates ("next year", "by spring") to calendar dates using the video date. If the video date is "not given", keep the speaker's words.
+- Keep names in their original script, e.g. 성상현. Name who makes each claim. Don't credit a guest's or quoted source's view to the host.
+- Copy numbers exactly. Keep Korean numbers in their original units with English in brackets, e.g. 3조원 (3 trillion won).
+- Inside an item, write "not given" for a missing detail. Never guess or fill in. If a whole field has nothing, leave it empty.
+- Include evidence on both sides, not just the alarming side.
+- One item per point. Ignore ads, sponsorships, greetings and channel promotion. Write in English.
+
+Fields:
+- relevant: {TOPIC["relevant"]}
+- relevance_reason: one short line saying why.
+""" + "\n".join(f"- {name}: {field['ask']}" for name, field in FIELDS.items())
 
 
 class Busy(Exception):
@@ -92,15 +108,12 @@ def to_text(v, s):
              f"Relevant: {'no' if s.get('relevant') is False else 'yes'} – {s.get('relevance_reason') or 'unclear'}"]
     if s.get("relevant") is False:
         return "\n".join(lines)
-    for label, key in [("Speakers", "speakers"), ("Core claim", "core_claim"), ("Calls", "calls"),
-                       ("Evidence", "evidence"), ("Forecasts", "forecasts"),
-                       ("Studies", "studies"),
-                       ("Changed view", "changed_view"), ("Would change their view", "would_change_view"),
-                       # only in summaries made before PROMPT_VERSION 9
-                       ("Key argument", "key_argument"), ("Data cited", "data_cited"),
-                       ("Prediction + timeframe", "predictions"), ("Speaker's recommended action", "speaker_actions")]:
+    # This topic's fields in order, then any others stored by an older topic
+    for key in dict.fromkeys([*FIELDS, *s]):
+        if key in ("relevant", "relevance_reason"):
+            continue
         val = s.get(key)
         text = "; ".join(val) if isinstance(val, list) else (val or "")
         if text:
-            lines.append(f"{label}: {text}")
+            lines.append(f"{key.replace('_', ' ').capitalize()}: {text}")
     return "\n".join(lines)
