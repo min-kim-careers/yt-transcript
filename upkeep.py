@@ -19,14 +19,25 @@ KEEP = 7                                  # daily copies kept
 GITHUB_FILE = "backup/app-data.json"      # replaced each day; git keeps the older versions
 
 
-def github(path="", body=None):
-    """Request to SUMMARIES_REPO on GitHub: GET, or PUT if there is a body. Returns the JSON reply."""
-    req = urllib.request.Request(f"https://api.github.com/repos/{keys.get('SUMMARIES_REPO')}{path}",
+def github(path="", body=None, repo="", token=""):
+    """Request to a GitHub repo (the saved one, unless given): GET, or PUT if there is a body. Returns the JSON reply."""
+    req = urllib.request.Request(f"https://api.github.com/repos/{repo or keys.get('SUMMARIES_REPO')}{path}",
                                  data=json.dumps(body).encode() if body else None, method="PUT" if body else "GET",
-                                 headers={"Authorization": f"Bearer {keys.get('GITHUB_TOKEN')}",
+                                 headers={"Authorization": f"Bearer {token or keys.get('GITHUB_TOKEN')}",
                                           "User-Agent": "yt_transcript", "Accept": "application/vnd.github+json"})
     with urllib.request.urlopen(req, timeout=30) as r:
         return json.load(r)
+
+
+def put_file(path, text, message, **where):
+    """Add a file to the repo, or replace it. where: repo and token, if not the saved ones."""
+    body = {"message": message, "content": base64.b64encode(text.encode()).decode()}
+    try:
+        body["sha"] = github(f"/contents/{path}", **where)["sha"]  # needed to replace a file
+    except urllib.error.HTTPError as e:
+        if e.code != 404:  # 404: nothing to replace
+            raise
+    github(f"/contents/{path}", body, **where)
 
 
 def backup_here():
@@ -45,14 +56,7 @@ def backup_github():
     """Everything except transcripts, logs and keys, to the summaries repo. Returns False if that repo isn't private."""
     if not github().get("private"):
         return False
-    text = json.dumps(db.export_data(), ensure_ascii=False, indent=1)
-    body = {"message": "Daily backup", "content": base64.b64encode(text.encode()).decode()}
-    try:
-        body["sha"] = github(f"/contents/{GITHUB_FILE}")["sha"]  # needed to replace a file
-    except urllib.error.HTTPError as e:
-        if e.code != 404:  # 404: first backup, nothing to replace
-            raise
-    github(f"/contents/{GITHUB_FILE}", body)
+    put_file(GITHUB_FILE, json.dumps(db.export_data(), ensure_ascii=False, indent=1), "Daily backup")
     return True
 
 

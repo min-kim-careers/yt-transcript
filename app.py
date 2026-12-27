@@ -92,8 +92,8 @@ def channel_label(url):
 
 def http_reason(e):
     """Plain-English reason for a failed GitHub request, with the technical detail in brackets."""
-    reasons = {401: "token rejected, check GITHUB_TOKEN", 403: "token lacks permission for the repo",
-               404: "repo not found, check SUMMARIES_REPO"}
+    reasons = {401: "your GitHub token may have expired. Make a new one in Settings", 403: "the GitHub token can't add files to the repo",
+               404: "GitHub repo not found, check it in Settings"}
     if isinstance(e, urllib.error.HTTPError):
         return f"{reasons.get(e.code, 'GitHub error')} ({e.code})"
     if isinstance(e, urllib.error.URLError):
@@ -549,21 +549,6 @@ def check_key_text(key):
         raise HTTPException(400, "That doesn't look like a key. Copy it again")
 
 
-def test_key(url, key):
-    """One small request to see if the key works. Returns the reply; raises 400 if the key is refused."""
-    check_key_text(key)
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}", "User-Agent": "yt_transcript"})
-    try:
-        with urllib.request.urlopen(req, timeout=15) as r:
-            return json.load(r)
-    except urllib.error.HTTPError as e:
-        if e.code in (400, 401, 403, 404):
-            raise HTTPException(400, f"Not saved. This key doesn't work ({e.code})")
-        raise HTTPException(502, f"Not saved. Couldn't check the key, try again later ({e.code})")
-    except OSError:
-        raise HTTPException(502, "Not saved. No internet connection")
-
-
 class AiSettings(BaseModel):
     service: str
     key: str = ""    # "" = keep the saved key
@@ -603,13 +588,31 @@ class GithubKey(BaseModel):
 
 @app.put("/api/settings/github")
 def save_github(req: GithubKey):
-    key, repo = req.key.strip(), req.repo.strip()
+    """Tested first by adding a small file to the repo; nothing is saved if that fails."""
+    token = req.key.strip()
+    repo = re.sub(r"^(https?://)?(www\.)?github\.com/|(\.git)?/?$", "", req.repo.strip())  # a pasted link is fine too
     if not re.fullmatch(r"[\w-]+/[\w.-]+", repo, re.ASCII):
-        raise HTTPException(400, "Write the repo as owner/name")
-    found = test_key(f"https://api.github.com/repos/{repo}", key)
-    keys.save(GITHUB_TOKEN=key, SUMMARIES_REPO=repo)
-    return {"msg": "Saved. It works." if found.get("private")
-            else "Saved, but this repo is public. Anyone can read your summaries."}
+        raise HTTPException(400, "Write the repo as owner/name, or paste its link")
+    check_key_text(token)
+    found = None
+    try:
+        found = upkeep.github(repo=repo, token=token)
+        upkeep.put_file("connection-test.txt", "YT Transcripts can add files here. You can delete this one.\n",
+                        "Connection test", repo=repo, token=token)
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            why = "GitHub doesn't accept this token. Copy it again, or make a new one"
+        elif e.code in (403, 404):
+            why = ("This token can't add files to the repo. Set its Contents permission to Read and write" if found else
+                   "Can't open this repo. Check its name, and that you picked it when making the token")
+        else:
+            why = f"GitHub had a problem, try again later ({e.code})"
+        raise HTTPException(400, f"Not saved. {why}")
+    except OSError:
+        raise HTTPException(502, "Not saved. No internet connection")
+    keys.save(GITHUB_TOKEN=token, SUMMARIES_REPO=repo)
+    return {"msg": "Saved. A test file was added to your repo." if found.get("private")
+            else "Saved, but this repo is public. Anyone can read your summaries, and backups won't be sent to it."}
 
 
 @app.delete("/api/settings/{service}")

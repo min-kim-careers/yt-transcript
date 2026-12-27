@@ -419,6 +419,12 @@
 {/snippet}
 
 {#snippet aiFields()}
+  {#if !chosen.set}
+    <p class={muted}>
+      A key lets the app use an AI service to write your summaries. Not sure which to choose? Gemini has a free plan.
+      Press <b>Get a key</b>, sign in, create a key, then paste it here and save.
+    </p>
+  {/if}
   <!-- a typed key is cleared when the service changes, so it can't be sent to the wrong one -->
   <NativeSelect class="w-full" aria-label="AI service" bind:value={aiService} onchange={() => ((aiKey = ""), (aiModels = chosen.models))}>
     {#each settings.services as s}<option value={s.id}>{s.name}{s.set ? " ✓" : ""}</option>{/each}
@@ -456,9 +462,21 @@
   </div>
 {/snippet}
 {#snippet githubFields()}
-  <Input aria-label="GitHub repo" placeholder="Repo, e.g. you/summaries" autocapitalize="off" bind:value={githubRepo} />
+  <p class={muted}>
+    Mainly so an AI assistant can read your summaries: connect it to this repo, and you don't have to copy and paste them.
+    A private repo also gets a daily backup of your summaries, channels, prompt and schedule. Skip this if you only read summaries here.
+  </p>
+  <ol class="list-decimal space-y-1 pl-5">
+    <li><a class={link} href="https://github.com/new?name=yt-summaries&visibility=private" target="_blank" rel="noreferrer">Create a private repo</a> (needs a free GitHub account).</li>
+    <li>
+      <a class={link} href="https://github.com/settings/personal-access-tokens/new?name=YT+Transcripts&contents=write&expires_in=366" target="_blank" rel="noreferrer">Create a token</a>.
+      Choose <b>Only select repositories</b>, pick that repo, then <b>Generate token</b>. The rest is filled in.
+    </li>
+    <li>Paste both here and save. The app adds a small test file to check it works.</li>
+  </ol>
+  <Input aria-label="GitHub repo" placeholder="Repo name or link, e.g. you/yt-summaries" autocapitalize="off" bind:value={githubRepo} />
   <Input type="password" autocomplete="off" aria-label="GitHub token" placeholder="Paste your GitHub token" bind:value={githubKey} />
-  <p class={muted}>Allow the token to use only this repo, with Contents: read and write. If the repo is private, a daily backup of your summaries, channels, prompt and schedule goes there too.</p>
+  <p class={muted}>The token lasts up to a year. The app tells you when it stops working.</p>
 {/snippet}
 
 {#snippet fold(key, title)}
@@ -722,7 +740,7 @@
       {/if}
 
       {@render keyBox("ai", "AI for summaries", settings.services.find((s) => s.id === settings.service), "", aiFields, () => ({ service: aiService, key: aiKey, models: aiModels }), aiKey.trim() || chosen.set, promptBox)}
-      {@render keyBox("github", "GitHub upload (optional)", settings.github, "https://github.com/settings/personal-access-tokens/new", githubFields, () => ({ key: githubKey, repo: githubRepo }), githubKey.trim() && githubRepo.trim())}
+      {@render keyBox("github", "GitHub upload (optional)", settings.github, "", githubFields, () => ({ key: githubKey, repo: githubRepo }), githubKey.trim() && githubRepo.trim())}
 
       <div class="space-y-2 text-sm">
         <h3 class="font-medium">Stay safe</h3>

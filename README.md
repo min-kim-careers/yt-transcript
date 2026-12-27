@@ -1,11 +1,11 @@
 # YouTube Transcripts
 
-Scheduled pipeline that turns long Korean and English YouTube videos into short, structured summaries with Gemini, and publishes the relevant ones to a separate GitHub repo. Runs unattended on a Debian mini PC. You choose what the summaries contain.
+Scheduled pipeline that turns long Korean and English YouTube videos into short, structured summaries with Gemini, and sends the relevant ones to a private GitHub repo, mainly so an AI assistant can read them without copy and paste. Runs unattended on a Debian mini PC. You choose what the summaries contain.
 
 ```
 schedule → yt-dlp: new videos from saved channels → transcript → SQLite
              → Gemini Flash (Flash-Lite fallback), JSON schema, relevance flag
-             → relevant summaries → one file per run in yt_summaries
+             → relevant summaries → one file per run in your GitHub repo
 ```
 
 ![A run falls back from Gemini Flash to Flash-Lite on a 429 and still finishes](screenshot.png)
@@ -26,17 +26,26 @@ Stack: Python, FastAPI, yt-dlp, SQLite, Gemini API, Svelte 5, Tailwind, Docker C
 
 ## Run
 
+1. Install [Docker Desktop](https://docs.docker.com/get-started/get-docker/) and open it. On Linux, Docker Engine with Compose is enough.
+2. On this page, press **Code**, then **Download ZIP**, and unzip it. Or use `git clone`.
+3. Open a terminal in that folder and run:
+
 ```bash
-docker compose -f compose.dev.yml up -d    # http://localhost:5173
+docker compose -f compose.dev.yml up -d
 ```
 
-Add keys under **Settings** in the app, or in `.env`: `GEMINI_API_KEY` (free from Google AI Studio). Optional: `GITHUB_TOKEN` (fine-grained, Contents read/write on one repo) and `SUMMARIES_REPO` to publish summaries. Optional `keywords.local.txt` (one per line) for the transcript filter.
+4. Open http://localhost:5173. The first start takes a few minutes.
+5. Open **Settings** and follow the steps there. An AI key is needed for summaries. GitHub is optional.
+
+To stop the app, run `docker compose -f compose.dev.yml down`. Your data is kept.
+
+Keys can also go in `.env`: `GEMINI_API_KEY`, `GITHUB_TOKEN` (fine-grained, Contents read/write on one repo) and `SUMMARIES_REPO`. Optional `keywords.local.txt` (one per line) for the transcript filter.
 
 ## Backups and updates
 
 **Every day:**
 - A full copy of the database goes to `backups/` on this computer. The last 7 are kept.
-- If you set up a **private** GitHub repo, your summaries, channels, prompt and schedule go there as `backup/app-data.json`. Transcripts and keys are never included. Nothing is uploaded to a public repo.
+- If you set up a **private** GitHub repo, your summaries, channels, prompt and schedule go there as `backup/app-data.json`. Transcripts and keys are never included. This backup is never sent to a public repo, but summaries are if you choose one.
 
 **To restore** a copy from `backups/`, or `app-data.json` after downloading it into this folder:
 
