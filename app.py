@@ -4,29 +4,42 @@ API server: runs the fetch and summary jobs. The UI (web/) is served by Vite and
 import base64
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo, available_timezones
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 import analysis
 import core
 import db
+import keys
 
 DELAY = 2                 # seconds between videos
 BACKOFF = [60, 180, 600]  # waits after each consecutive rate limit; then the job stops
 NEWEST_PER_CHANNEL = 3    # "Fetch my channels" only takes each channel's newest videos
+LOCAL_ONLY = os.environ.get("BIND", "127.0.0.1") == "127.0.0.1"  # False = other devices can open the app
 MAX_AGE_DAYS = 7          # ...uploaded in the last this many days
-GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")      # fine-grained token: Contents read/write on SUMMARIES_REPO only
-SUMMARIES_REPO = os.environ.get("SUMMARIES_REPO", "")  # e.g. me/yt_summaries; each summary run adds one file there
 
 app = FastAPI()
+
+
+@app.middleware("http")
+async def same_site_only(request: Request, call_next):
+    """Refuse requests sent by other websites open in the same browser."""
+    origin = request.headers.get("origin")
+    if origin and urllib.parse.urlsplit(origin).netloc != request.headers.get("host"):
+        return PlainTextResponse("Blocked: sent by another website", 403)
+    return await call_next(request)
+
+
 db.init()
 # One job at a time, so we never hit YouTube in parallel. counts feed the "Finished" line.
 job = {"running": False, "stop": False, "log": [], "id": 0, "started": 0, "counts": {}}
@@ -186,8 +199,9 @@ def run_summaries(ids, push=True):
 def summarize_all(ids):
     """Summarise each video with Gemini, skipping ones already done with this prompt. Returns the IDs summarised."""
     done = []
-    if not analysis.GEMINI_API_KEY:
-        log("No Gemini key. Add GEMINI_API_KEY to .env", "error")
+    prompt = db.prompt() or analysis.PROMPT
+    if not analysis.ready():
+        log("Not summarising: no AI key. Add one in Settings", "warn")
         return done
     for n, vid in enumerate(ids, 1):
         if job["stop"]:
@@ -196,7 +210,7 @@ def summarize_all(ids):
         if not v or v["status"] != "ok":
             continue
         old = db.get_summary(vid)
-        if old and old["prompt_version"] == analysis.PROMPT_VERSION:
+        if old and old["prompt_version"] == analysis.version(prompt):
             log(f"Already summarised: {v['title']}", "warn")
             continue
         if not v["full_text"]:
@@ -205,14 +219,14 @@ def summarize_all(ids):
         log(f"Summarising: {v['title']} {prefix}")
         try:
             header = f"Video date: {v['upload_date'] or 'not given'}\nChannel: {v['channel']}\nTitle: {v['title']}"
-            summary, model = analysis.summarize(f"{header}\n\nTranscript:\n{v['full_text']}", log)
+            summary, model = analysis.summarize(f"{header}\n\nTranscript:\n{v['full_text']}", log, prompt)
         except (analysis.Busy, urllib.error.URLError) as e:  # next videos would fail the same way
-            log(f"Stopped summarising: {'Gemini is busy on all models, try later' if isinstance(e, analysis.Busy) else 'no network'} ({getattr(e, 'reason', e)})", "error")
+            log(f"Stopped summarising: {'the AI service is busy, try later' if isinstance(e, analysis.Busy) else 'no network'} ({getattr(e, 'reason', e)})", "error")
             return done
         except Exception as e:
             log(f"Couldn't summarise {v['title']} ({e})", "error")
             continue
-        db.save_summary(vid, summary, model, analysis.PROMPT_VERSION)  # saved right away
+        db.save_summary(vid, summary, model, analysis.version(prompt))  # saved right away
         log(f"Summarised: {v['title']}", "ok")
         count("summarised")
         done.append(vid)
@@ -223,9 +237,9 @@ def upload(suffix, text, message):
     """Add one new file to SUMMARIES_REPO, named by UTC time (never overwritten). Returns its path."""
     path = time.strftime("%Y-%m-%d_%H%M%S", time.gmtime()) + suffix
     body = {"message": message, "content": base64.b64encode(text.encode()).decode()}
-    req = urllib.request.Request(f"https://api.github.com/repos/{SUMMARIES_REPO}/contents/{path}",
+    req = urllib.request.Request(f"https://api.github.com/repos/{keys.get('SUMMARIES_REPO')}/contents/{path}",
                                  data=json.dumps(body).encode(), method="PUT", headers={
-                                     "Authorization": f"Bearer {GITHUB_TOKEN}", "User-Agent": "yt_transcript",
+                                     "Authorization": f"Bearer {keys.get('GITHUB_TOKEN')}", "User-Agent": "yt_transcript",
                                      "Accept": "application/vnd.github+json"})
     urllib.request.urlopen(req, timeout=30).close()
     return path
@@ -242,7 +256,7 @@ def push_summaries(ids, push=True):
     if not push:
         log("Not sending to GitHub: turned off")
         return
-    if not (GITHUB_TOKEN and SUMMARIES_REPO):
+    if not (keys.get("GITHUB_TOKEN") and keys.get("SUMMARIES_REPO")):
         log("Not sending to GitHub: GITHUB_TOKEN or SUMMARIES_REPO not set", "warn")
         return
     text = "\n\n".join(f"{analysis.to_text(v, db.get_summary(i)['summary'])}\n{v['url']}"
@@ -256,7 +270,7 @@ def push_summaries(ids, push=True):
 
 def report_errors():
     """If this job logged any errors, upload its whole log so they show up in the review."""
-    if not (GITHUB_TOKEN and SUMMARIES_REPO) or not any(l["level"] == "error" for l in job["log"]):
+    if not (keys.get("GITHUB_TOKEN") and keys.get("SUMMARIES_REPO")) or not any(l["level"] == "error" for l in job["log"]):
         return
     text = "\n".join(time.strftime("%Y-%m-%d %H:%M:%S UTC  ", time.gmtime(l["time"])) + l["msg"] for l in job["log"])
     try:
@@ -289,6 +303,9 @@ def start_fetch(req: FetchRequest):
     urls = core.parse_urls(req.text)
     if not urls:
         raise HTTPException(400, "No URLs found")
+    other = [u for u in urls if not core.is_youtube(u)]
+    if other:
+        raise HTTPException(400, f"Only YouTube links work. Remove: {', '.join(other)}")
     return start("Fetch pasted URLs", run_job, urls, req.max_new, req.summarize, req.push)
 
 
@@ -390,6 +407,8 @@ class SummarizeRequest(BaseModel):
 def start_summarize(req: SummarizeRequest):
     if not req.ids:
         raise HTTPException(400, "No videos selected")
+    if not analysis.ready():
+        raise HTTPException(400, "No AI key. Add one in Settings")
     return start(f"Summarise {len(req.ids)} video(s)", run_summaries, req.ids, req.push)
 
 
@@ -404,7 +423,123 @@ def stop():
 
 @app.get("/api/status")
 def status():
-    return job
+    """The current job, plus which keys are set (yes/no only, never the keys), so the UI can grey out the rest."""
+    return job | {"has": {"ai": analysis.ready(), "github": bool(keys.get("GITHUB_TOKEN") and keys.get("SUMMARIES_REPO"))}}
+
+
+@app.get("/api/settings")
+def get_settings():
+    """Which keys are set, and if they were saved here (else .env). Never the keys: only the last 4 characters, and only if LOCAL_ONLY."""
+    def info(name):
+        key = keys.get(name)
+        return {"set": bool(key), "saved": keys.is_saved(name), "end": key[-4:] if LOCAL_ONLY and len(key) > 12 else ""}
+    services = [{"id": i, "name": s["name"], "get_key": s["get_key"], "models": analysis.models(i)}
+                | info(analysis.key_name(i)) for i, s in analysis.SERVICES.items()]
+    return {"local_only": LOCAL_ONLY, "service": analysis.service(), "services": services, "github": info("GITHUB_TOKEN"),
+            "repo": keys.get("SUMMARIES_REPO")}
+
+
+def check_key_text(key):
+    if not re.fullmatch(r"[!-~]+", key):  # plain characters, no spaces
+        raise HTTPException(400, "That doesn't look like a key. Copy it again")
+
+
+def test_key(url, key):
+    """One small request to see if the key works. Returns the reply; raises 400 if the key is refused."""
+    check_key_text(key)
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}", "User-Agent": "yt_transcript"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        if e.code in (400, 401, 403, 404):
+            raise HTTPException(400, f"Not saved. This key doesn't work ({e.code})")
+        raise HTTPException(502, f"Not saved. Couldn't check the key, try again later ({e.code})")
+    except OSError:
+        raise HTTPException(502, "Not saved. No internet connection")
+
+
+class AiSettings(BaseModel):
+    service: str
+    key: str = ""    # "" = keep the saved key
+    models: str = Field("", max_length=200)  # comma-separated, tried in order
+
+
+@app.put("/api/settings/ai")
+def save_ai(req: AiSettings):
+    """Choose the service for summaries. Tested first; nothing is saved if the test fails."""
+    if req.service not in analysis.SERVICES:
+        raise HTTPException(400, "Unknown service")
+    name = analysis.key_name(req.service)
+    models = analysis.split(req.models) or analysis.split(analysis.SERVICES[req.service]["models"])
+    key = req.key.strip() or keys.get(name)
+    check_key_text(key)
+    works, busy = 0, ""
+    for model in models:  # a very short summary with each: checks the key, model name and account credit in one go
+        try:
+            analysis.ask("Title: Test\n\nTranscript:\nTea is best hot.", model, analysis.PROMPT, req.service, key)
+            works += 1
+        except analysis.Busy as e:  # fine if another model works
+            busy = f"Not saved. Try again later. {e}"
+        except (RuntimeError, ValueError) as e:
+            raise HTTPException(400, f"Not saved. {e}")
+        except OSError:
+            raise HTTPException(502, "Not saved. No internet connection")
+    if not works:
+        raise HTTPException(502, busy)
+    keys.save(**{"AI_SERVICE": req.service, f"{req.service.upper()}_MODEL": ",".join(models)} | ({name: key} if req.key.strip() else {}))
+    return {"msg": "Saved. It works."}
+
+
+class GithubKey(BaseModel):
+    key: str
+    repo: str
+
+
+@app.put("/api/settings/github")
+def save_github(req: GithubKey):
+    key, repo = req.key.strip(), req.repo.strip()
+    if not re.fullmatch(r"[\w-]+/[\w.-]+", repo, re.ASCII):
+        raise HTTPException(400, "Write the repo as owner/name")
+    found = test_key(f"https://api.github.com/repos/{repo}", key)
+    keys.save(GITHUB_TOKEN=key, SUMMARIES_REPO=repo)
+    return {"msg": "Saved. It works." if found.get("private")
+            else "Saved, but this repo is public. Anyone can read your summaries."}
+
+
+@app.delete("/api/settings/{service}")
+def remove_key(service: str):
+    if service == "github":
+        names = ["GITHUB_TOKEN", "SUMMARIES_REPO"]
+    elif service in analysis.SERVICES:
+        names = [analysis.key_name(service)]
+    else:
+        raise HTTPException(404, "Not found")
+    keys.save(**dict.fromkeys(names, ""))
+    return {"msg": "Removed. Now using the key in .env." if keys.get(names[0]) else "Removed."}
+
+
+@app.get("/api/prompt")
+def get_prompt():
+    own = db.prompt()
+    return {"text": own or analysis.PROMPT, "own": bool(own)}
+
+
+class PromptUpdate(BaseModel):
+    text: str = Field(max_length=10000)  # "" = back to the default
+
+
+@app.put("/api/prompt")
+def save_prompt(req: PromptUpdate):
+    text = req.text.replace("\r\n", "\n").strip()
+    if text:
+        names = analysis.fields(text)
+        if not {"relevant", "relevance_reason"} <= set(names):
+            raise HTTPException(400, 'Not saved. Keep the "Fields:" line, and the "- relevant:" and "- relevance_reason:" lines under it')
+        if not 3 <= len(names) <= 15:
+            raise HTTPException(400, "Not saved. Add 1 to 13 fields of your own under relevance_reason")
+    db.save_prompt("" if text == analysis.PROMPT else text)
+    return get_prompt()
 
 
 @app.get("/api/log")

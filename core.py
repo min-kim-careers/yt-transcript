@@ -47,6 +47,7 @@ GONE_SIGNS = ("Private video", "Video unavailable", "has been removed", "members
 NOT_READY_SIGNS = ("live event will begin", "Premieres in")
 
 YDL_OPTS = {"quiet": True, "no_warnings": True, "skip_download": True, "ignore_no_formats_error": True,
+            "allowed_extractors": ["youtube.*"],  # never open other sites, even if a link gets past is_youtube
             # rough upload dates ("3 days ago") in channel listings, so old videos are skipped unfetched
             "extractor_args": {"youtubetab": {"approximate_date": [""]}}}
 
@@ -64,6 +65,13 @@ def new_ydl():
 
 
 URL_RE = re.compile(r"https?://.+?(?=https?://|[\s,;|\"'<>]|$)")  # also splits links pasted with no gap
+
+
+YOUTUBE_RE = re.compile(r"https?://([a-z0-9-]+\.)*(youtube\.com|youtu\.be)([/?#]|$)", re.IGNORECASE)
+
+
+def is_youtube(url):
+    return bool(YOUTUBE_RE.match(url))
 
 
 def parse_urls(text):

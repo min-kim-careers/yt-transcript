@@ -1,4 +1,4 @@
-"""SQLite storage. One file: transcripts.db next to this script. Tables: videos, summaries, channels, logs, schedule."""
+"""SQLite storage. One file: transcripts.db next to this script. Tables: videos, summaries, channels, logs, schedule, prompt."""
 import json
 import os
 import sqlite3
@@ -43,8 +43,21 @@ def init():
         enabled INTEGER DEFAULT 1, time TEXT DEFAULT '14:00', max_new INTEGER DEFAULT 30,
         summarize INTEGER DEFAULT 1, push INTEGER DEFAULT 1,
         timezone TEXT DEFAULT 'Australia/Melbourne')""")
+    # The user's own summary prompt: one row at most
+    _run("CREATE TABLE IF NOT EXISTS prompt (id INTEGER PRIMARY KEY, text TEXT)")
     if not _run("SELECT 1 FROM schedule"):
         _run("INSERT INTO schedule DEFAULT VALUES")
+
+
+def prompt():
+    """The user's own summary prompt, or "" if they use the default."""
+    rows = _run("SELECT text FROM prompt")
+    return rows[0]["text"] if rows else ""
+
+
+def save_prompt(text):
+    """"" goes back to the default."""
+    _run("INSERT OR REPLACE INTO prompt (id, text) VALUES (1, ?)", (text,))
 
 
 def schedule():

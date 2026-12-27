@@ -13,5 +13,6 @@ web/dist/
 *.cookies
 cookies*.txt
 .env
+secrets.json*
 keywords.local.txt
 channels.local.txt

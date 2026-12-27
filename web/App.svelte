@@ -21,6 +21,7 @@
 
   // --- state ---
   let urlText = $state("") // URLs pasted for a manual fetch
+  let has = $state({ ai: true, github: true }) // which keys the server has; features without one are greyed out
   let running = $state(false) // is a job running on the server
   let job = $state("") // which job this page started: "fetch" or "summarize"
   let started = $state(0) // when the running job started (ms, from the server)
@@ -35,6 +36,15 @@
   let selected = $state([]) // ids ticked for copying together
   let shown = $state(1) // list pages shown: 50 videos each, or 14 fetch days each when grouped
   let channels = $state([]) // saved channels for "Fetch my channels"
+  let settings = $state(null) // which keys are set (never the keys), loaded when the Settings popup opens
+  let showSettings = $state(false)
+  let editing = $state("") // what is being changed in Settings: "ai", "github" or "prompt"
+  let prompt = $state(null) // summary prompt: { text, own }
+  let promptText = $state("") // the prompt being edited
+  let aiService = $state("gemini"), aiKey = $state(""), aiModels = $state("") // AI service being set up in Settings
+  const chosen = $derived(settings?.services.find((s) => s.id === aiService))
+  let githubKey = $state(""), githubRepo = $state("") // typed in Settings, cleared once saved
+  let keyMsg = $state({}) // result of the last save or remove: { service, ok, text }
   let schedule = $state(null) // daily run settings, kept on the server
   const timezones = [...new Set(["Australia/Melbourne", "Asia/Seoul", ...Intl.supportedValuesOf("timeZone")])]
   let chText = $state("") // channel links to add
@@ -121,6 +131,7 @@
     started = s.started * 1000
     if (!s.running) job = ""
     running = s.running
+    has = s.has
     log = lines
     pollTimer = setTimeout(poll, running ? 1000 : 30000)
   }
@@ -163,6 +174,53 @@
 
   async function loadChannels() {
     channels = await getJson("/api/channels")
+  }
+
+  async function openSettings() {
+    ;[settings, prompt] = await Promise.all([getJson("/api/settings"), getJson("/api/prompt")])
+    resetForm()
+    keyMsg = {}
+    showSettings = true
+  }
+
+  // boxes back to what is saved; never keeps a typed key
+  function resetForm() {
+    aiKey = githubKey = editing = ""
+    aiService = settings.service
+    aiModels = settings.services.find((s) => s.id === aiService).models
+    githubRepo = settings.repo
+  }
+
+  function closeSettings() {
+    showSettings = false
+    resetForm()
+  }
+
+  // save (body given) or remove a key; service: "github", "ai" (save) or the AI service's id (remove)
+  async function changeKey(service, body) {
+    if (!body && !confirm("Remove this key from the app?")) return
+    busy = service
+    const res = await sendJson(`/api/settings/${service}`, body ? "PUT" : "DELETE", body)
+    const r = await res.json().catch(() => ({}))
+    busy = ""
+    if (res.ok) {
+      settings = await getJson("/api/settings")
+      resetForm()
+      poll() // switches the features that need the key on or off
+    }
+    keyMsg = { service: service === "github" ? service : "ai", ok: res.ok, text: r.msg || (typeof r.detail === "string" ? r.detail : "Something went wrong") }
+  }
+
+  // save the summary prompt; "" goes back to the default
+  async function savePrompt(text) {
+    if (!text && !confirm("Go back to the default prompt? Yours will be deleted.")) return
+    const res = await sendJson("/api/prompt", "PUT", { text })
+    const r = await res.json().catch(() => ({}))
+    if (res.ok) {
+      prompt = r
+      editing = ""
+    }
+    keyMsg = { service: "prompt", ok: res.ok, text: res.ok ? "Saved. Used from the next summary." : typeof r.detail === "string" ? r.detail : "Not saved. The prompt is too long." }
   }
 
   async function loadSchedule() {
@@ -263,6 +321,7 @@
   // reusable Tailwind class strings
   const btnGray =
     "rounded bg-gray-500 px-3 py-1.5 text-sm text-white hover:bg-gray-600"
+  const link = "text-blue-600 hover:underline dark:text-blue-400"
   const btnLine =
     "inline-flex items-center gap-1.5 rounded border border-gray-300 px-2 py-1 text-sm whitespace-nowrap hover:bg-gray-100 disabled:opacity-50 dark:border-gray-600 dark:hover:bg-gray-800"
   const input =
@@ -296,9 +355,58 @@
   <span class="inline-block size-3 animate-spin rounded-full border-2 border-current border-t-transparent"></span>
 {/snippet}
 
-{#snippet onOff(title, on, change)}
-  <label class="relative inline-flex cursor-pointer align-middle" {title}>
-    <input type="checkbox" class="peer sr-only" aria-label={title} checked={!!on} onchange={(e) => change(e.target.checked)} />
+{#snippet needs(ok, what)}
+  {#if !ok}<span class="text-xs {muted}">needs {what}</span>{/if}
+{/snippet}
+
+<!-- one key in Settings: its status, the boxes to enter it (hidden behind "Change" once set), and the last result -->
+{#snippet keyBox(service, title, info, url, fields, body, ready)}
+  <form class="space-y-2 rounded-lg border border-gray-200 p-3 text-sm dark:border-gray-700" onsubmit={(e) => (e.preventDefault(), changeKey(service, body()))}>
+    <div class="flex items-center gap-3">
+      <h3 class="flex-1 font-medium">{title}</h3>
+      {#if info.set}
+        <span class="text-green-700 dark:text-green-400">✓ {info.name ?? "Set"}{info.end ? ` (…${info.end})` : ""}</span>
+        <button type="button" class={link} onclick={() => { const was = editing; resetForm(); keyMsg = {}; editing = was === service ? "" : service }}>{editing === service ? "Cancel" : "Change"}</button>
+      {:else if url}
+        <a class={link} href={url} target="_blank" rel="noreferrer">Get a key</a>
+      {/if}
+    </div>
+    {#if !info.set || editing === service}
+      {@render fields()}
+      <div class="flex items-center justify-between">
+        <button class={btnSm} disabled={!ready || busy === service}>{#if busy === service}{@render spinner()} Checking…{:else}Save{/if}</button>
+        {#if (service === "ai" ? chosen : info).saved}
+          <button type="button" class="text-red-600 hover:underline dark:text-red-400" onclick={() => changeKey(service === "ai" ? aiService : service)}>Remove key</button>
+        {/if}
+      </div>
+    {/if}
+    {#if keyMsg.service === service}
+      <p role="status" class={keyMsg.ok ? "text-green-700 dark:text-green-400" : "text-red-600 dark:text-red-400"}>{keyMsg.text}</p>
+    {/if}
+  </form>
+{/snippet}
+
+{#snippet aiFields()}
+  <!-- a typed key is cleared when the service changes, so it can't be sent to the wrong one -->
+  <select class="{input} w-full" aria-label="AI service" bind:value={aiService} onchange={() => ((aiKey = ""), (aiModels = chosen.models))}>
+    {#each settings.services as s}<option value={s.id}>{s.name}{s.set ? " ✓" : ""}</option>{/each}
+  </select>
+  <div class="flex items-center gap-3">
+    <input type="password" autocomplete="off" class="{input} min-w-0 flex-1" aria-label="AI key" placeholder={chosen.set ? "Key saved. Paste a new one to replace it" : `Paste your ${chosen.name} key`} bind:value={aiKey} />
+    <a class={link} href={chosen.get_key} target="_blank" rel="noreferrer">Get a key</a>
+  </div>
+  <label class="flex items-center gap-3">Model <input class="{input} min-w-0 flex-1" autocapitalize="off" bind:value={aiModels} /></label>
+  <p class={muted}>Add a comma and a second model as a backup if the first is busy. Saving makes a tiny test summary with each.</p>
+{/snippet}
+{#snippet githubFields()}
+  <input class="{input} w-full" aria-label="GitHub repo" placeholder="Repo, e.g. you/summaries" autocapitalize="off" bind:value={githubRepo} />
+  <input type="password" autocomplete="off" class="{input} w-full" aria-label="GitHub token" placeholder="Paste your GitHub token" bind:value={githubKey} />
+  <p class={muted}>Allow the token to use only this repo, with Contents: read and write.</p>
+{/snippet}
+
+{#snippet onOff(title, on, change, disabled = false)}
+  <label class="relative inline-flex align-middle {disabled ? 'opacity-50' : 'cursor-pointer'}" {title}>
+    <input type="checkbox" class="peer sr-only" aria-label={title} {disabled} checked={!!on} onchange={(e) => change(e.target.checked)} />
     <span class="h-5 w-9 rounded-full bg-gray-300 transition peer-checked:bg-blue-600 dark:bg-gray-600 after:absolute after:left-0.5 after:top-0.5 after:size-4 after:rounded-full after:bg-white after:transition peer-checked:after:translate-x-4"></span>
   </label>
 {/snippet}
@@ -315,9 +423,12 @@
   <div class="flex items-center justify-between">
     <h1 class="text-xl font-bold">YT Transcripts</h1>
     <!-- folds every section and video group; settings like Max new stay -->
+    <div class="flex gap-4">
+    <button class="text-sm {muted} hover:underline" onclick={openSettings}>Settings</button>
     <button class="text-sm {muted} hover:underline" onclick={() => ((sections = { fetch: false, log: false, videos: false }), (expanded = {}), (shown = 1))}
       >Collapse all</button
     >
+    </div>
   </div>
 
   <section class="space-y-3">
@@ -325,12 +436,19 @@
     {#if sections.fetch !== false}
     <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
       <label class="text-sm">Max new <input type="number" min="0" class="{input} ml-1 w-16 py-1" bind:value={maxNew} /></label>
-      <label class={check}><input type="checkbox" bind:checked={autoSum} />Summarize new</label>
-      <label class={check}><input type="checkbox" bind:checked={push} />Send to GitHub</label>
+      <!-- without the key these show as off, but your choice is kept for when it is added -->
+      <label class={check}><input type="checkbox" disabled={!has.ai} checked={autoSum && has.ai} onchange={(e) => (autoSum = e.target.checked)} />Summarize new {@render needs(has.ai, "AI key")}</label>
+      <label class={check}><input type="checkbox" disabled={!has.github} checked={push && has.github} onchange={(e) => (push = e.target.checked)} />Send to GitHub {@render needs(has.github, "GitHub token")}</label>
       {#if running}
         <button class="{btnGray} ml-auto" onclick={stopFetch}>Stop</button>
       {/if}
     </div>
+    {#if !has.ai || !has.github}
+      <p class="text-sm {muted}">
+        {has.ai ? "" : "Summaries need an AI key. "}{has.github ? "" : "Sending to GitHub needs a token. "}
+        <button class="text-blue-600 hover:underline dark:text-blue-400" onclick={openSettings}>Add in Settings</button>. Fetching and copying work without them.
+      </p>
+    {/if}
     <div class="{tile} h-33">
       <h3 class="text-sm font-medium">Paste URLs</h3>
       <div class="flex min-h-0 flex-1 gap-2">
@@ -401,10 +519,10 @@
             <label class={row}>Max new videos
               <input type="number" min="0" class="{input} w-16 py-1" title="0 = no limit" value={schedule.max_new}
                 onchange={(e) => (e.target.value ? updateSchedule({ max_new: +e.target.value }) : (e.target.value = schedule.max_new))} /></label>
-            <div class={row}>Summarize new
-              {@render onOff("Summarize new videos", schedule.summarize, (on) => updateSchedule({ summarize: on }))}</div>
-            <div class={row}>Send to GitHub
-              {@render onOff("Send to GitHub", schedule.push, (on) => updateSchedule({ push: on }))}</div>
+            <div class={row}><span>Summarize new {@render needs(has.ai, "AI key")}</span>
+              {@render onOff("Summarize new videos", schedule.summarize && has.ai, (on) => updateSchedule({ summarize: on }), !has.ai)}</div>
+            <div class={row}><span>Send to GitHub {@render needs(has.github, "GitHub token")}</span>
+              {@render onOff("Send to GitHub", schedule.push && has.github, (on) => updateSchedule({ push: on }), !has.github)}</div>
           </div>
         {/if}
       </div>
@@ -465,8 +583,8 @@
       {/if}
       <div class="flex w-full flex-wrap gap-2 sm:ml-auto sm:w-auto">
         {#if selected.length || job === "summarize"}
-          <button class={btnLine} onclick={summarize} disabled={running}
-            >{#if job === "summarize"}{@render spinner()} Summarizing…{:else}Summarize{/if}</button
+          <button class={btnLine} onclick={summarize} disabled={running || !has.ai}
+            >{#if job === "summarize"}{@render spinner()} Summarizing…{:else}Summarize{has.ai ? "" : " (needs AI key)"}{/if}</button
           >
         {/if}
         <button class={btnLine} onclick={() => copyAll("summaries", "&summaries=true")} disabled={busy === "summaries"}
@@ -532,6 +650,74 @@
     {/if}
     {/if}
   </section>
+
+  {#if showSettings}
+    <dialog
+      use:showModal
+      onclose={closeSettings}
+      aria-label="Settings"
+      class="m-auto max-h-[85dvh] w-[calc(100%-2rem)] max-w-xl space-y-4 overflow-auto rounded-lg bg-white p-4 text-gray-900 backdrop:bg-black/50 dark:bg-gray-900 dark:text-gray-100"
+    >
+      <div class="flex items-center justify-between">
+        <h2 class="font-semibold">Settings</h2>
+        <button class="{iconBtn} px-1" title="Close" onclick={closeSettings}>✕</button>
+      </div>
+
+      <!-- how this copy is really set up -->
+      {#if settings.local_only}
+        <p class="rounded-lg bg-green-50 p-3 text-sm text-green-900 dark:bg-green-950 dark:text-green-200">✓ Only this computer can open the app.</p>
+      {:else}
+        <p class="rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+          ⚠ Anyone on your Wi-Fi can open this app and change these keys. Only use it on Wi-Fi you trust.
+        </p>
+      {/if}
+
+      {@render keyBox("ai", "AI for summaries", settings.services.find((s) => s.id === settings.service), "", aiFields, () => ({ service: aiService, key: aiKey, models: aiModels }), aiKey.trim() || chosen.set)}
+      {@render keyBox("github", "GitHub upload (optional)", settings.github, "https://github.com/settings/personal-access-tokens/new", githubFields, () => ({ key: githubKey, repo: githubRepo }), githubKey.trim() && githubRepo.trim())}
+
+      <div class="space-y-2 rounded-lg border border-gray-200 p-3 text-sm dark:border-gray-700">
+        <div class="flex items-center gap-3">
+          <h3 class="flex-1 font-medium">Summary prompt</h3>
+          <span class={muted}>{prompt.own ? "Yours" : "Default"}</span>
+          <button class={link} onclick={() => ((promptText = prompt.text), (keyMsg = {}), (editing = editing === "prompt" ? "" : "prompt"))}>{editing === "prompt" ? "Cancel" : "Change"}</button>
+        </div>
+        {#if editing === "prompt"}
+          <p class={muted}>
+            Tell the AI what you want from each video. Each line under "Fields:" becomes a section of the summary, e.g. <code>- key_points: up to 5 main points</code>.
+            Keep the two "relevan…" lines: they decide which summaries go to GitHub.
+          </p>
+          <textarea class="{input} h-80 w-full" aria-label="Summary prompt" maxlength="10000" bind:value={promptText}></textarea>
+          <div class="flex items-center justify-between">
+            <button class={btnSm} disabled={!promptText.trim() || promptText.trim() === prompt.text} onclick={() => savePrompt(promptText)}>Save</button>
+            {#if prompt.own}
+              <button class="text-red-600 hover:underline dark:text-red-400" onclick={() => savePrompt("")}>Reset to default</button>
+            {/if}
+          </div>
+        {/if}
+        {#if keyMsg.service === "prompt"}
+          <p role="status" class={keyMsg.ok ? "text-green-700 dark:text-green-400" : "text-red-600 dark:text-red-400"}>{keyMsg.text}</p>
+        {/if}
+      </div>
+
+      <div class="space-y-2 text-sm">
+        <h3 class="font-medium">Stay safe</h3>
+        <ul class="list-disc space-y-1 pl-5">
+          <li>Use a new key just for this app. If you pay for the AI service, set a spending limit: a stolen key can cost you money.</li>
+          <li>Keep your GitHub repo private, or anyone can read your summaries.</li>
+          <li>Never open this app to the internet. Strangers could delete your videos and use your keys.</li>
+          <li>Key stolen? Delete it where you made it, then save a new one here.</li>
+        </ul>
+        <details>
+          <summary class="cursor-pointer {muted}">Where do my keys and videos go?</summary>
+          <ul class="mt-1 list-disc space-y-1 pl-5 {muted}">
+            <li>Keys stay in a file on the computer running this app. The file isn't encrypted.</li>
+            <li>Each key is only sent to the service it belongs to.</li>
+            <li>To make a summary, the full transcript is sent to the AI service you chose. Some may use it to improve their products, most often on free plans. Check the one you choose.</li>
+          </ul>
+        </details>
+      </div>
+    </dialog>
+  {/if}
 
   {#if open}
     <!-- popup over the page; Esc closes it too -->
