@@ -1,4 +1,4 @@
-"""SQLite storage. One file: transcripts.db next to this script. Tables: videos, summaries, channels, logs."""
+"""SQLite storage. One file: transcripts.db next to this script. Tables: videos, summaries, channels, logs, schedule."""
 import json
 import os
 import sqlite3
@@ -38,6 +38,24 @@ def init():
     # Job log, kept across jobs and restarts (only the newest LOG_KEEP lines)
     _run("""CREATE TABLE IF NOT EXISTS logs (
         id INTEGER PRIMARY KEY AUTOINCREMENT, job INTEGER, time REAL, level TEXT, msg TEXT)""")
+    # Daily run settings: always exactly one row. time is "HH:MM", 24h, in timezone.
+    _run("""CREATE TABLE IF NOT EXISTS schedule (
+        enabled INTEGER DEFAULT 1, time TEXT DEFAULT '14:00', max_new INTEGER DEFAULT 30,
+        summarize INTEGER DEFAULT 1, push INTEGER DEFAULT 1,
+        timezone TEXT DEFAULT 'Australia/Melbourne')""")
+    if not _run("SELECT 1 FROM schedule"):
+        _run("INSERT INTO schedule DEFAULT VALUES")
+
+
+def schedule():
+    return _run("SELECT * FROM schedule")[0]
+
+
+def update_schedule(**fields):
+    """Set any of enabled, time, timezone, max_new, summarize, push."""
+    for k in ("enabled", "time", "timezone", "max_new", "summarize", "push"):
+        if k in fields:
+            _run(f"UPDATE schedule SET {k} = ?", (fields[k],))
 
 
 LOG_KEEP = 2000

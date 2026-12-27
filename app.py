@@ -8,10 +8,12 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo, available_timezones
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import analysis
 import core
@@ -28,6 +30,7 @@ app = FastAPI()
 db.init()
 # One job at a time, so we never hit YouTube in parallel. counts feed the "Finished" line.
 job = {"running": False, "stop": False, "log": [], "id": 0, "started": 0, "counts": {}}
+start_lock = threading.Lock()  # so a click and the daily run can't both start a job
 
 
 def log(msg, level="info"):
@@ -265,9 +268,10 @@ def report_errors():
 
 def start(title, target, *args):
     """Run target(*args) as the one background job. title heads its part of the log."""
-    if job["running"]:
-        raise HTTPException(409, "A job is already running")
-    job.update(running=True, stop=False, log=[], id=db.next_job_id(), started=time.time(), counts={})
+    with start_lock:
+        if job["running"]:
+            raise HTTPException(409, "A job is already running")
+        job.update(running=True, stop=False, log=[], id=db.next_job_id(), started=time.time(), counts={})
     log(title, "job")
     threading.Thread(target=target, args=args, daemon=True).start()
     return {"ok": True}
@@ -295,6 +299,50 @@ def start_fetch_channels(req: FetchRequest):
     if not urls:
         raise HTTPException(400, "No channels enabled")
     return start("Fetch my channels", run_job, urls, req.max_new, req.summarize, req.push, NEWEST_PER_CHANNEL)
+
+
+def daily_run():
+    """Press "Fetch my channels" every day at the time set in the UI. Skipped if a job is running then."""
+    last = ""  # the minute of the last run, so it starts only once in that minute
+    while True:
+        try:
+            s = db.schedule()
+            now = datetime.now(ZoneInfo(s["timezone"])).strftime("%Y-%m-%d %H:%M")
+            if s["enabled"] and now.endswith(s["time"]) and now != last:
+                last = now
+                start_fetch_channels(FetchRequest(max_new=s["max_new"], summarize=s["summarize"], push=s["push"]))
+        except Exception as e:
+            log(f"Daily run skipped ({e})", "warn")
+        time.sleep(20)
+
+
+threading.Thread(target=daily_run, daemon=True).start()
+
+
+@app.get("/api/schedule")
+def get_schedule():
+    """The daily run settings, plus when it next runs (in the chosen timezone)."""
+    s = db.schedule()
+    now = datetime.now(ZoneInfo(s["timezone"]))
+    day = now + timedelta(days=s["time"] <= now.strftime("%H:%M"))  # tomorrow if today's time has passed
+    return s | {"next": f"{day:%a %d %b}, {s['time']}"}
+
+
+class ScheduleUpdate(BaseModel):
+    enabled: bool | None = None
+    time: str | None = Field(None, pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+    timezone: str | None = None  # e.g. "Asia/Seoul"
+    max_new: int | None = Field(None, ge=0)  # 0 = no limit
+    summarize: bool | None = None
+    push: bool | None = None
+
+
+@app.patch("/api/schedule")
+def update_schedule(req: ScheduleUpdate):
+    if req.timezone is not None and req.timezone not in available_timezones():
+        raise HTTPException(400, "Unknown timezone")
+    db.update_schedule(**req.model_dump(exclude_none=True))
+    return get_schedule()
 
 
 @app.get("/api/channels")
