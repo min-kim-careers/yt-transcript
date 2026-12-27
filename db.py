@@ -2,6 +2,7 @@
 import json
 import os
 import sqlite3
+import time
 from pathlib import Path
 
 DB_PATH = Path(os.environ.get("DB_PATH", Path(__file__).with_name("transcripts.db")))
@@ -26,7 +27,7 @@ def init():
         lang TEXT, status TEXT, full_text TEXT, filtered_text TEXT,
         fetched_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
     # One summary per video. summary is the model's JSON answer; prompt_version marks stale ones;
-    # relevant is 0 if Gemini judged the video not relevant (kept, but not pushed).
+    # relevant is 0 if the AI judged the video not useful (kept, but not pushed).
     _run("""CREATE TABLE IF NOT EXISTS summaries (
         video_id TEXT PRIMARY KEY, summary TEXT, model TEXT, prompt_version INTEGER,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP, relevant INTEGER DEFAULT 1)""")
@@ -38,11 +39,20 @@ def init():
     # Job log, kept across jobs and restarts (only the newest LOG_KEEP lines)
     _run("""CREATE TABLE IF NOT EXISTS logs (
         id INTEGER PRIMARY KEY AUTOINCREMENT, job INTEGER, time REAL, level TEXT, msg TEXT)""")
-    # Daily run settings: always exactly one row. time is "HH:MM", 24h, in timezone.
+    # checked_at: when a channel run last got everything new from it (unix time). Added later.
+    if "checked_at" not in {c["name"] for c in _run("PRAGMA table_info(channels)")}:
+        _run("ALTER TABLE channels ADD COLUMN checked_at REAL")
+    # Schedule settings: always exactly one row. days: "0123456", Monday = 0. times: "08:00,18:00", 24h, in timezone.
+    # last_run: unix time of the last scheduled run, or of the last change to when it runs.
     _run("""CREATE TABLE IF NOT EXISTS schedule (
-        enabled INTEGER DEFAULT 1, time TEXT DEFAULT '14:00', max_new INTEGER DEFAULT 30,
+        enabled INTEGER DEFAULT 0, days TEXT DEFAULT '0123456', times TEXT DEFAULT '14:00', max_new INTEGER DEFAULT 30,
         summarize INTEGER DEFAULT 1, push INTEGER DEFAULT 1,
-        timezone TEXT DEFAULT 'Australia/Melbourne')""")
+        timezone TEXT DEFAULT 'Australia/Melbourne', last_run REAL)""")
+    if "times" not in {c["name"] for c in _run("PRAGMA table_info(schedule)")}:  # had one daily time before
+        _run("ALTER TABLE schedule ADD COLUMN days TEXT DEFAULT '0123456'")
+        _run("ALTER TABLE schedule ADD COLUMN times TEXT")
+        _run("ALTER TABLE schedule ADD COLUMN last_run REAL")
+        _run("UPDATE schedule SET times = time, last_run = ?", (time.time(),))
     # The user's own summary prompt: one row at most
     _run("CREATE TABLE IF NOT EXISTS prompt (id INTEGER PRIMARY KEY, text TEXT)")
     if not _run("SELECT 1 FROM schedule"):
@@ -65,8 +75,8 @@ def schedule():
 
 
 def update_schedule(**fields):
-    """Set any of enabled, time, timezone, max_new, summarize, push."""
-    for k in ("enabled", "time", "timezone", "max_new", "summarize", "push"):
+    """Set any of enabled, days, times, timezone, max_new, summarize, push, last_run."""
+    for k in ("enabled", "days", "times", "timezone", "max_new", "summarize", "push", "last_run"):
         if k in fields:
             _run(f"UPDATE schedule SET {k} = ?", (fields[k],))
 
@@ -105,8 +115,8 @@ def add_channel(url):
 
 
 def update_channel(url, **fields):
-    """Set any of name, enabled, status. A URL that isn't a listed channel is ignored."""
-    fields = {k: v for k, v in fields.items() if k in ("name", "enabled", "status")}
+    """Set any of name, enabled, status, checked_at. A URL that isn't a listed channel is ignored."""
+    fields = {k: v for k, v in fields.items() if k in ("name", "enabled", "status", "checked_at")}
     if fields:
         sets = ",".join(f"{k} = ?" for k in fields)
         _run(f"UPDATE channels SET {sets} WHERE url = ?", (*fields.values(), url))

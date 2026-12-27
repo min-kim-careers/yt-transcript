@@ -106,10 +106,11 @@ def parse_channels(text):
     return list(dict.fromkeys(ok)), bad
 
 
-def list_video_ids(ydl, url, newest=0, meta=None, min_date=""):
+def list_video_ids(ydl, url, newest=0, meta=None, min_date="", since=""):
     """Channel/playlist/video URL -> video IDs (only the first `newest` per list if set; listings are
     newest first). min_date ("YYYYMMDD"): stop at older videos (listing dates are
-    rough; undated ones are kept). meta (dict): gets the channel name.
+    rough; undated ones are kept). since ("YYYYMMDD"): also take everything from this day on, however many.
+    meta (dict): gets the channel name.
     Only reads the listing, not each video."""
     m = VIDEO_ID_RE.search(url)
     if m and "list=" not in url:  # a single video: ID is in the URL, no request needed
@@ -126,13 +127,13 @@ def list_video_ids(ydl, url, newest=0, meta=None, min_date=""):
     ids = []
     for e in info["entries"]:
         if e.get("ie_key") == "Youtube":
-            if newest and len(ids) >= newest:
-                break
-            if min_date and (e.get("upload_date") or "99999999") < min_date:
+            date = e.get("upload_date") or ""
+            if not (since and date >= since) and (
+                    (newest and len(ids) >= newest) or (min_date and (date or "99999999") < min_date)):
                 break  # newest first, so the rest are older too
             ids.append(e["id"])
         elif e.get("url"):  # channel tab (Videos / Shorts / Live) -> list it too
-            ids += list_video_ids(ydl, e["url"], newest, min_date=min_date)
+            ids += list_video_ids(ydl, e["url"], newest, min_date=min_date, since=since)
     return list(dict.fromkeys(ids))  # remove duplicates, keep order
 
 

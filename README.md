@@ -1,9 +1,9 @@
 # YouTube Transcripts
 
-Daily pipeline that turns long Korean and English YouTube videos into short, structured summaries with Gemini, and publishes the relevant ones to a separate GitHub repo. Runs unattended on a Debian mini PC.
+Scheduled pipeline that turns long Korean and English YouTube videos into short, structured summaries with Gemini, and publishes the relevant ones to a separate GitHub repo. Runs unattended on a Debian mini PC. You choose what the summaries contain.
 
 ```
-daily timer → yt-dlp: new videos from saved channels → transcript → SQLite
+schedule → yt-dlp: new videos from saved channels → transcript → SQLite
              → Gemini Flash (Flash-Lite fallback), JSON schema, relevance flag
              → relevant summaries → one file per run in yt_summaries
 ```

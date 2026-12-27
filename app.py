@@ -10,7 +10,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime, time as clock, timedelta
+from typing import Annotated
 from zoneinfo import ZoneInfo, available_timezones
 
 from fastapi import FastAPI, HTTPException, Request
@@ -24,9 +25,10 @@ import keys
 
 DELAY = 2                 # seconds between videos
 BACKOFF = [60, 180, 600]  # waits after each consecutive rate limit; then the job stops
-NEWEST_PER_CHANNEL = 3    # "Fetch my channels" only takes each channel's newest videos
+NEWEST_PER_CHANNEL = 3    # channel runs take each channel's newest videos
 LOCAL_ONLY = os.environ.get("BIND", "127.0.0.1") == "127.0.0.1"  # False = other devices can open the app
 MAX_AGE_DAYS = 7          # ...uploaded in the last this many days
+MAX_GAP_DAYS = 30         # ...plus everything since the channel was last checked, up to this many days back
 
 app = FastAPI()
 
@@ -123,20 +125,26 @@ def fetch_one(ydl, vid, prefix, min_date=""):
             if v["status"] == "ok":
                 log(f"Got transcript: {v['title']} {prefix}", "ok")
             elif v["status"] == "old":
-                log(f"Older than {MAX_AGE_DAYS} days, skipped: {v['title']} {prefix}", "warn")
+                log(f"Too old, skipped: {v['title']} {prefix}", "warn")
             else:
                 log(f"{'No captions' if v['status'] == 'no_captions' else 'Unavailable'}: {v['title']} {prefix}", "warn")
         return not wait(DELAY)
 
 
+def days_ago(days):
+    return time.time() - days * 86400
+
+
 def run_job(urls, max_new, summarize=False, push=True, newest=0):
     """Fetch new videos from each URL, then (if asked) summarise them plus recent ones a past run missed."""
     try:
+        # a longer gap since the last channel run means looking further back for missed summaries too
+        checked = [c["checked_at"] for c in db.channels() if c["url"] in urls and c["checked_at"]] if newest else []
+        since = max(min([time.time(), *checked]) - MAX_AGE_DAYS * 86400, days_ago(MAX_GAP_DAYS))
         fetched = fetch_all(urls, max_new, newest)
         if summarize and not job["stop"]:
             # also videos a past run missed (e.g. Gemini quota ran out), top channels first
-            since = time.strftime("%Y-%m-%d", time.localtime(time.time() - MAX_AGE_DAYS * 86400))
-            ids = list(dict.fromkeys(db.unsummarised(since) + fetched))
+            ids = list(dict.fromkeys(db.unsummarised(time.strftime("%Y-%m-%d", time.localtime(since))) + fetched))
             if ids:
                 log(f"Summarising {len(ids)} video(s)")
                 push_summaries(summarize_all(ids), push)
@@ -148,17 +156,24 @@ def fetch_all(urls, max_new, newest):
     """Fetch the new videos of each URL. Returns the IDs fetched this run."""
     known = db.known_ids(include_old=bool(newest))  # pasted links fetch videos a channel run skipped as old
     fetched = []
-    # channel runs (newest set) skip videos older than MAX_AGE_DAYS; pasted links don't
-    min_date = time.strftime("%Y%m%d", time.localtime(time.time() - MAX_AGE_DAYS * 86400)) if newest else ""
+    day = lambda t: time.strftime("%Y%m%d", time.localtime(t))
+    checked = {c["url"]: c["checked_at"] for c in db.channels()}
     with core.new_ydl() as ydl:
         # One URL at a time: list it, fetch its new videos, then the next URL
         for url in urls:
             if job["stop"]:
                 break
             log(f"Checking {channel_label(url)}")
+            # Channel runs (newest set) take the newest few of the last MAX_AGE_DAYS, plus everything since the last
+            # check (with a day to spare, as listing dates are rough). Pasted links have no date limit.
+            started, complete, since, min_date = time.time(), True, "", ""
+            if newest:
+                min_date = day(days_ago(MAX_AGE_DAYS))
+                if checked.get(url):
+                    since = day(max(checked[url] - 86400, days_ago(MAX_GAP_DAYS)))
             meta = {}
             try:
-                found = core.list_video_ids(ydl, url, newest, meta, min_date)
+                found = core.list_video_ids(ydl, url, newest, meta, min_date, since)
             except Exception as e:
                 log(f"Couldn't check {channel_label(url)} ({e})", "error")
                 db.update_channel(url, status="failed")  # ignored if not a saved channel
@@ -174,9 +189,9 @@ def fetch_all(urls, max_new, newest):
                 log(f"{len(new)} new video(s) of {len(found)}", "info" if new else "warn")
             for n, vid in enumerate(new, 1):
                 if max_new and len(fetched) >= max_new:
-                    log(f"Stopped at your limit of {max_new} new videos", "warn")
+                    log(f"Stopped at your limit of {max_new} new videos" + (". The rest wait for the next run" if newest else ""), "warn")
                     return fetched
-                ok = fetch_one(ydl, vid, f"({n}/{len(new)})", min_date)
+                ok = fetch_one(ydl, vid, f"({n}/{len(new)})", min(min_date, since or min_date))
                 known.add(vid)
                 row = db.get(vid)  # None if not stored (e.g. stream not ready)
                 old = row and row["status"] == "old"
@@ -184,8 +199,12 @@ def fetch_all(urls, max_new, newest):
                     fetched.append(vid)
                 if not ok:
                     return fetched
+                if not row:
+                    complete = False  # try it again next run
                 if old:
                     break  # newest first: the rest of this channel is older too
+            if newest and complete:
+                db.update_channel(url, checked_at=started)
     return fetched
 
 
@@ -311,43 +330,57 @@ def start_fetch(req: FetchRequest):
 
 @app.post("/api/fetch-channels")
 def start_fetch_channels(req: FetchRequest):
-    """Like /api/fetch, but for the enabled channels in the channels table (newest videos only)."""
+    return fetch_channels(req, "Fetch my channels")
+
+
+def fetch_channels(req, title):
+    """Like /api/fetch, but for the enabled channels in the channels table (new videos only)."""
     urls = [c["url"] for c in db.channels() if c["enabled"]]
     if not urls:
         raise HTTPException(400, "No channels enabled")
-    return start("Fetch my channels", run_job, urls, req.max_new, req.summarize, req.push, NEWEST_PER_CHANNEL)
+    return start(title, run_job, urls, req.max_new, req.summarize, req.push, NEWEST_PER_CHANNEL)
 
 
-def daily_run():
-    """Press "Fetch my channels" every day at the time set in the UI. Skipped if a job is running then."""
-    last = ""  # the minute of the last run, so it starts only once in that minute
+def due_times(s):
+    """Every scheduled time (datetime) from 8 days ago to 8 days ahead, in order."""
+    tz = ZoneInfo(s["timezone"])
+    today = datetime.now(tz).date()
+    dates = [today + timedelta(days=n) for n in range(-8, 9)]
+    return [datetime.combine(d, clock.fromisoformat(t), tz) for d in dates if str(d.weekday()) in s["days"]
+            for t in s["times"].split(",") if t]
+
+
+def run_schedule():
+    """Start a channel run at each scheduled time. If the app was off or busy then, run once as soon as it can."""
     while True:
         try:
             s = db.schedule()
-            now = datetime.now(ZoneInfo(s["timezone"])).strftime("%Y-%m-%d %H:%M")
-            if s["enabled"] and now.endswith(s["time"]) and now != last:
-                last = now
-                start_fetch_channels(FetchRequest(max_new=s["max_new"], summarize=s["summarize"], push=s["push"]))
+            due = [d for d in due_times(s) if d.timestamp() <= time.time()]
+            if s["enabled"] and due and due[-1].timestamp() > (s["last_run"] or 0) and not job["running"]:
+                late = time.time() - due[-1].timestamp() > 600
+                db.update_schedule(last_run=time.time())  # first, so a crash can't make it run again and again
+                fetch_channels(FetchRequest(max_new=s["max_new"], summarize=s["summarize"], push=s["push"]),
+                               "Scheduled run" + (f" (late, was due {due[-1]:%a %H:%M})" if late else ""))
         except Exception as e:
-            log(f"Daily run skipped ({e})", "warn")
+            log(f"Scheduled run skipped ({e})", "warn")
         time.sleep(20)
 
 
-threading.Thread(target=daily_run, daemon=True).start()
+threading.Thread(target=run_schedule, daemon=True).start()
 
 
 @app.get("/api/schedule")
 def get_schedule():
-    """The daily run settings, plus when it next runs (in the chosen timezone)."""
+    """The schedule settings, plus when it next runs (in the chosen timezone; "" if no day or time is picked)."""
     s = db.schedule()
-    now = datetime.now(ZoneInfo(s["timezone"]))
-    day = now + timedelta(days=s["time"] <= now.strftime("%H:%M"))  # tomorrow if today's time has passed
-    return s | {"next": f"{day:%a %d %b}, {s['time']}"}
+    coming = [d for d in due_times(s) if d.timestamp() > time.time()]
+    return s | {"times": [t for t in s["times"].split(",") if t], "next": f"{coming[0]:%a %d %b, %H:%M}" if coming else ""}
 
 
 class ScheduleUpdate(BaseModel):
     enabled: bool | None = None
-    time: str | None = Field(None, pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+    days: str | None = Field(None, pattern=r"^[0-6]{0,7}$")  # Monday = 0
+    times: list[Annotated[str, Field(pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")]] | None = None
     timezone: str | None = None  # e.g. "Asia/Seoul"
     max_new: int | None = Field(None, ge=0)  # 0 = no limit
     summarize: bool | None = None
@@ -358,7 +391,17 @@ class ScheduleUpdate(BaseModel):
 def update_schedule(req: ScheduleUpdate):
     if req.timezone is not None and req.timezone not in available_timezones():
         raise HTTPException(400, "Unknown timezone")
-    db.update_schedule(**req.model_dump(exclude_none=True))
+    new = req.model_dump(exclude_none=True)
+    if req.times is not None:
+        times = sorted(set(req.times))
+        minutes = [int(t[:2]) * 60 + int(t[3:]) for t in times]
+        # each run asks YouTube about every channel, so keep them apart (also across midnight)
+        if len(times) > 1 and any(b - a < 60 for a, b in zip(minutes, minutes[1:] + [minutes[0] + 1440])):
+            raise HTTPException(400, "Keep times at least an hour apart, so YouTube doesn't block you")
+        new["times"] = ",".join(times)
+    if new.keys() & {"enabled", "days", "times", "timezone"}:
+        new["last_run"] = time.time()  # so a time that has already passed waits for its next turn
+    db.update_schedule(**new)
     return get_schedule()
 
 
@@ -533,7 +576,7 @@ class PromptUpdate(BaseModel):
 def save_prompt(req: PromptUpdate):
     text = req.text.replace("\r\n", "\n").strip()
     if text:
-        names = analysis.fields(text)
+        names = analysis.field_lines(text)
         if not {"relevant", "relevance_reason"} <= set(names):
             raise HTTPException(400, 'Not saved. Keep the "Fields:" line, and the "- relevant:" and "- relevance_reason:" lines under it')
         if not 3 <= len(names) <= 15:

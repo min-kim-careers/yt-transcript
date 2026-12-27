@@ -29,48 +29,51 @@ SERVICES = {
                    "extra": {"max_tokens": 16000, "provider": {"require_parameters": True, "data_collection": "deny"}}},
 }
 BUSY_WAITS = (10, 30)  # seconds to wait before retrying the whole list when every model is busy (HTTP 429/503)
-PROMPT_VERSION = 10   # bump after changing the prompt or schema: older summaries count as stale
+PROMPT_VERSION = 11   # bump after changing PROMPT: summaries made with the old one count as stale
 
-# The model must answer with exactly this JSON. The size limits keep answers short.
-def items(count, chars=200):
-    return {"type": "array", "items": {"type": "string", "maxLength": chars}, "maxItems": count}
+# The default prompt. Users can replace it in Settings. The "Fields:" lines also define the JSON the model must return.
+PROMPT = """You summarise a video for someone who has no time to watch it, so they can stay up to date and decide whether to watch it in full.
 
+The video's date, channel and title come before the transcript.
 
-SCHEMA = {
-    "type": "object",
-    "properties": {
-        "relevant": {"type": "boolean"},
-        "relevance_reason": {"type": "string", "maxLength": 150},
-        "speakers": items(4, chars=80),
-        "core_claim": {"type": "string", "maxLength": 300},
-        "calls": items(5, chars=350),
-        "evidence": items(5, chars=300),
-        "forecasts": items(3, chars=250),
-        "studies": items(2, chars=250),
-        "changed_view": {"type": "string", "maxLength": 250},
-        "would_change_view": items(3),
-    },
-    "required": ["relevant", "relevance_reason", "speakers", "core_claim", "calls", "evidence",
-                 "forecasts", "studies", "changed_view", "would_change_view"],
-}
+Rules:
+- Only report what is said. No opinions or advice of your own.
+- Convert relative dates ("next year", "by spring") to calendar dates using the video date. If the video date is "not given", keep the speaker's words.
+- Keep names in their original script. Name who makes each claim. Don't credit a guest's or quoted source's view to the host.
+- Copy numbers exactly, in their original units.
+- Never guess or fill in. If a field has nothing, leave it empty.
+- One item per point. Ignore ads, sponsorships, greetings and channel promotion. Write in English.
 
-PROMPT = """(removed: the owner's own prompt)"""
+Fields:
+- relevant: true if the video has news, facts, advice or arguments worth knowing. False if it is mostly promotion, small talk or a teaser. If false, leave all fields except relevance_reason empty.
+- relevance_reason: one short line saying why.
+- speakers: up to 4, each a name, and host or guest.
+- main_point: up to 1, the main message in one or two sentences.
+- key_points: up to 7, most important first, each understandable without the video.
+- facts_and_figures: up to 5 specific numbers, dates or findings, each with its source if stated.
+- what_to_do: up to 4 steps or recommendations the speaker gives.
+- coming_up: up to 3 upcoming events, releases or predictions, each with its date if stated."""
 
 
 class Busy(Exception):
     """Rate-limited or overloaded: worth retrying later."""
 
 
-def fields(prompt):
-    """Field names in a prompt: the "- name: ..." lines after the "Fields:" line. "Key points" -> "key_points"."""
+def field_lines(prompt):
+    """{name: what to extract} from the "- name: ..." lines after the "Fields:" line. "Key points" -> "key_points"."""
     after = re.split(r"(?mi)^fields:\s*$", prompt, maxsplit=1)[1:]
-    names = re.findall(r"(?m)^[-*]\s*([A-Za-z][A-Za-z0-9_ ]{0,39}):", after[0] if after else "")
-    return list(dict.fromkeys("_".join(n.lower().split()) for n in names))
+    lines = re.findall(r"(?m)^[-*]\s*([A-Za-z][A-Za-z0-9_ ]{0,39}):(.*)", after[0] if after else "")
+    return {"_".join(name.lower().split()): ask for name, ask in lines}
 
 
 def schema(prompt):
-    """The JSON the model must answer with: the prompt's fields. Ones not in SCHEMA are lists of up to 7 items."""
-    props = {n: SCHEMA["properties"].get(n) or items(7, chars=350) for n in fields(prompt)}
+    """The JSON the model must answer with: the prompt's fields, each a list. "up to 5" in a line sets its limit."""
+    props = {}
+    for name, ask in field_lines(prompt).items():
+        limit = re.search(r"up to (\d{1,2})\b", ask, re.IGNORECASE)
+        props[name] = {"type": "array", "items": {"type": "string", "maxLength": 350}, "maxItems": int(limit[1]) if limit else 7}
+    # these two decide which summaries go to GitHub
+    props |= {"relevant": {"type": "boolean"}, "relevance_reason": {"type": "string", "maxLength": 150}}
     return {"type": "object", "properties": props, "required": list(props)}
 
 
@@ -159,6 +162,11 @@ def summarize(text, progress=print, prompt=PROMPT):
     raise Busy("all models busy")
 
 
+# old summaries: labels that differ from the field name
+LABELS = {"would_change_view": "Would change their view", "predictions": "Prediction + timeframe",
+          "speaker_actions": "Speaker's recommended action"}
+
+
 def to_text(v, s):
     """Video row + summary dict -> the copy-paste template. Empty fields are left out;
     an irrelevant video shows only its reason, even if the model filled in more."""
@@ -166,19 +174,13 @@ def to_text(v, s):
              f"Relevant: {'no' if s.get('relevant') is False else 'yes'} – {s.get('relevance_reason') or 'unclear'}"]
     if s.get("relevant") is False:
         return "\n".join(lines)
-    known = [("Speakers", "speakers"), ("Core claim", "core_claim"), ("Calls", "calls"),
-             ("Evidence", "evidence"), ("Forecasts", "forecasts"),
-             ("Studies", "studies"),
-             ("Changed view", "changed_view"), ("Would change their view", "would_change_view"),
-             # only in summaries made before PROMPT_VERSION 9
-             ("Key argument", "key_argument"), ("Data cited", "data_cited"),
-             ("Prediction + timeframe", "predictions"), ("Speaker's recommended action", "speaker_actions")]
-    # fields from the user's own prompt: "key_points" -> "Key points"
-    skip = {"relevant", "relevance_reason", *(key for _, key in known)}
-    if "tickers_markets" in s:  # made before PROMPT_VERSION 9: fields that were never shown
-        skip |= {"tags", "tickers_markets", "unsourced_claims"}
-    for label, key in known + [(k.replace("_", " ").capitalize(), k) for k in s if k not in skip]:
-        val = s.get(key)
+    hidden = {"relevant", "relevance_reason"}
+    if "tickers_markets" in s:  # an old summary: fields that were never shown
+        hidden |= {"tags", "tickers_markets", "unsourced_claims"}
+    for key, val in s.items():
+        if key in hidden:
+            continue
+        label = LABELS.get(key) or key.replace("_", " ").capitalize()  # "key_points" -> "Key points"
         text = "; ".join(val) if isinstance(val, list) else (val or "")
         if text:
             lines.append(f"{label}: {text}")
