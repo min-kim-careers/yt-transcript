@@ -7,7 +7,7 @@
   let maxNew = $state(saved.maxNew ?? 50) // cap on new videos per run (0 = no limit)
   let autoSum = $state(saved.autoSum ?? true) // summarise new videos right after fetching
   let push = $state(saved.push ?? true) // send summaries to GitHub
-  let sortBy = $state(saved.sortBy ?? "fetched") // list order
+  let sortBy = $state(saved.sortBy === "newest" ? "newest" : "fetched") // list order
   let byChannel = $state(saved.byChannel ?? true) // "Recently fetched": split each day into channel groups
   let expanded = $state(saved.expanded ?? {}) // video group key -> true when unfolded
   let sections = $state(saved.sections ?? {}) // which foldable sections are open
@@ -32,7 +32,6 @@
   let viewMode = $state("filtered") // viewer: summary, filtered or full text
   let selected = $state([]) // ids ticked for copying together
   let shown = $state(1) // list pages shown: 50 videos each, or 14 fetch days each when grouped
-  let chFilter = $state("") // filter for the channels table
   let channels = $state([]) // saved channels for "Fetch my channels"
   let chText = $state("") // channel links to add
   let chResult = $state("") // result of the last Add
@@ -51,7 +50,6 @@
   })
   const sorters = {
     newest: byDate,
-    oldest: (a, b) => -byDate(a, b),
     // newest fetch day first; within it, channel groups by their newest fetch, then newest fetch first
     fetched: (a, b) => {
       const ka = fetchDay(a) + "|" + a.channel, kb = fetchDay(b) + "|" + b.channel
@@ -63,9 +61,6 @@
         b.fetched_at.localeCompare(a.fetched_at)
       )
     },
-    title: (a, b) => a.title.localeCompare(b.title),
-    channel: (a, b) => a.channel.localeCompare(b.channel) || byDate(a, b),
-    status: (a, b) => a.status.localeCompare(b.status) || byDate(a, b),
   }
   const sorted = $derived([...videos].sort(sorters[sortBy]))
   const days = $derived([...new Set(sorted.map(fetchDay))]) // newest first when grouped
@@ -74,10 +69,6 @@
       ? sorted.filter((v) => days.indexOf(fetchDay(v)) < 14 * shown)
       : sorted.slice(0, 50 * shown),
   )
-  const shownChannels = $derived(
-    channels.filter((c) => (c.name + c.url).toLowerCase().includes(chFilter.toLowerCase())),
-  )
-
   // "Recently fetched" groups: day, and day|channel. Folded until clicked.
   const toggle = (key) => (expanded[key] = !expanded[key])
   const chKey = (v) => fetchDay(v) + "|" + v.channel
@@ -112,7 +103,6 @@
     videos = await getJson(`/api/videos?q=${encodeURIComponent(q)}`)
   }
 
-  // Ask the server for job progress every second while a job runs
   // Job status and the saved log: every second while a job runs, every 30 s otherwise
   // (so a cron run shows up without reloading)
   let pollTimer
@@ -149,7 +139,7 @@
     await fetch("/api/stop", { method: "POST" })
   }
 
-  // fetch the pasted URLs, or (channels=true) the ones in channels.local.txt on the server
+  // fetch the pasted URLs, or (channels=true) the enabled channels
   async function startFetch(channels = false) {
     const res = await fetch(channels ? "/api/fetch-channels" : "/api/fetch", {
       method: "POST",
@@ -181,12 +171,6 @@
     loadChannels()
   }
 
-  // switch all shown channels (all, or those matching the filter) on or off
-  async function setAllChannels(on) {
-    for (const c of shownChannels) await sendJson("/api/channels", "PATCH", { url: c.url, enabled: on })
-    loadChannels()
-  }
-
   async function removeChannel(c) {
     if (!confirm(`Remove ${c.name || c.url}?`)) return
     await fetch(`/api/channels?url=${encodeURIComponent(c.url)}`, { method: "DELETE" })
@@ -213,7 +197,7 @@
       ta.setSelectionRange(0, text.length) // iPhone needs this to select everything
       const ok = document.execCommand("copy")
       ta.remove()
-      if (!ok) return alert("Copy failed. Try again, or use Download.")
+      if (!ok) return alert("Copy failed. Try again.")
     }
     copied = key
     setTimeout(() => (copied = ""), 2000)
@@ -330,22 +314,13 @@
               <button class={btnSm} onclick={addChannels} disabled={!chText.trim()}>Add</button>
             </div>
             {#if chResult}<p class="text-sm {muted}">{chResult}</p>{/if}
-            {#if channels.length > 8}
-              <input class="{input} w-full py-1" placeholder="Filter channels" bind:value={chFilter} />
-            {/if}
             <div class="max-h-80 overflow-auto">
               <table class="w-full table-fixed text-sm">
                 <thead class="text-xs {muted}">
-                  <tr><th class="w-14"></th><th class="text-left font-normal">Channel</th><th class="w-2/5 text-left font-normal">Title filter</th><th class="w-12 font-normal"
-                    ><label class="relative inline-flex cursor-pointer align-middle" title="Switch all shown channels on or off">
-                      <input type="checkbox" class="peer sr-only" checked={shownChannels.length > 0 && shownChannels.every((c) => c.enabled)}
-                        onchange={(e) => setAllChannels(e.target.checked)} />
-                      <span class="h-5 w-9 rounded-full bg-gray-300 transition peer-checked:bg-blue-600 dark:bg-gray-600 after:absolute after:left-0.5 after:top-0.5 after:size-4 after:rounded-full after:bg-white after:transition peer-checked:after:translate-x-4"></span>
-                    </label></th
-                  ><th class="w-8"></th></tr>
+                  <tr><th class="w-14"></th><th class="text-left font-normal">Channel</th><th class="w-12"></th><th class="w-8"></th></tr>
                 </thead>
                 <tbody>
-                  {#each shownChannels as c (c.url)}
+                  {#each channels as c (c.url)}
                     <tr class={c.enabled ? "" : "opacity-50"}>
                       <td class="whitespace-nowrap" title="Top channels are fetched and summarised first">
                         <button class="{iconBtn} px-1 text-base" onclick={() => updateChannel(c.url, { move: -1 })}>↑</button
@@ -354,14 +329,6 @@
                       <td class="truncate py-1.5">
                         {#if c.status === "failed"}<span class="text-red-600" title="Last fetch failed">✗</span>{/if}
                         <a class="hover:underline" href={c.url} target="_blank">{c.name || c.url.split("/")[3]}</a>
-                      </td>
-                      <td>
-                        <input
-                          class="w-full rounded border border-transparent bg-transparent px-1 py-0.5 hover:border-gray-300 focus:border-gray-400 dark:hover:border-gray-600"
-                          value={c.title_filter}
-                          placeholder="all videos"
-                          onchange={(e) => updateChannel(c.url, { title_filter: e.target.value })}
-                        />
                       </td>
                       <td class="text-center">
                         <label class="relative inline-flex cursor-pointer align-middle" title="Include in Fetch my channels">
@@ -433,11 +400,7 @@
     <div class="flex items-center gap-2">
       <select class="{input} py-1" bind:value={sortBy} onchange={() => (shown = 1)}>
         <option value="newest">Newest</option>
-        <option value="oldest">Oldest</option>
         <option value="fetched">Recently fetched</option>
-        <option value="title">Title</option>
-        <option value="channel">Channel</option>
-        <option value="status">Status</option>
       </select>
       {#if sortBy === "fetched"}
         <label class="text-sm whitespace-nowrap"><input type="checkbox" bind:checked={byChannel} /> By channel</label>
@@ -457,7 +420,6 @@
       <button class={btnSm} onclick={() => copyAll("copy")} disabled={busy === "copy"}
         >{#if busy === "copy"}{@render spinner()}{/if}{copied === "copy" ? "Copied ✓" : selected.length ? `Copy ${selected.length}` : "Copy all"}</button
       >
-      <a class="text-sm text-blue-600 hover:underline dark:text-blue-400" href={`${exportUrl}&download=true`}>Download</a>
       {#if selected.length}
         <button class="{btnSm} ml-auto bg-red-600 hover:bg-red-700" onclick={() => deleteVideos(selected)}>Delete</button>
       {/if}

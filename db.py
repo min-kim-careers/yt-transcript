@@ -25,21 +25,16 @@ def init():
         id TEXT PRIMARY KEY, url TEXT, title TEXT, channel TEXT, upload_date TEXT,
         lang TEXT, status TEXT, full_text TEXT, filtered_text TEXT,
         fetched_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
-    # One summary per video. summary is the model's JSON answer; prompt_version marks stale ones.
+    # One summary per video. summary is the model's JSON answer; prompt_version marks stale ones;
+    # relevant is 0 if Gemini judged the video not relevant (kept, but not pushed).
     _run("""CREATE TABLE IF NOT EXISTS summaries (
         video_id TEXT PRIMARY KEY, summary TEXT, model TEXT, prompt_version INTEGER,
-        created_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
-    # relevant: 0 if Gemini judged the video not relevant (kept, but not pushed). Added later.
-    if "relevant" not in {c["name"] for c in _run("PRAGMA table_info(summaries)")}:
-        _run("ALTER TABLE summaries ADD COLUMN relevant INTEGER DEFAULT 1")
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP, relevant INTEGER DEFAULT 1)""")
     # Channels for "Fetch my channels". name/status are filled in by the first fetch.
+    # position: list order; top ones are fetched and summarised first.
     _run("""CREATE TABLE IF NOT EXISTS channels (
-        url TEXT PRIMARY KEY, name TEXT DEFAULT '', title_filter TEXT DEFAULT '',
-        enabled INTEGER DEFAULT 1, status TEXT DEFAULT '', added_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
-    # position: list order of channels; top ones are fetched and summarised first. Added later.
-    if "position" not in {c["name"] for c in _run("PRAGMA table_info(channels)")}:
-        _run("ALTER TABLE channels ADD COLUMN position INTEGER DEFAULT 0")
-        _renumber([c["url"] for c in _run("SELECT url FROM channels ORDER BY added_at, url")])
+        url TEXT PRIMARY KEY, name TEXT DEFAULT '', enabled INTEGER DEFAULT 1,
+        status TEXT DEFAULT '', added_at TEXT DEFAULT CURRENT_TIMESTAMP, position INTEGER DEFAULT 0)""")
     # Job log, kept across jobs and restarts (only the newest LOG_KEEP lines)
     _run("""CREATE TABLE IF NOT EXISTS logs (
         id INTEGER PRIMARY KEY AUTOINCREMENT, job INTEGER, time REAL, level TEXT, msg TEXT)""")
@@ -79,8 +74,8 @@ def add_channel(url):
 
 
 def update_channel(url, **fields):
-    """Set any of name, title_filter, enabled, status. A URL that isn't a listed channel is ignored."""
-    fields = {k: v for k, v in fields.items() if k in ("name", "title_filter", "enabled", "status")}
+    """Set any of name, enabled, status. A URL that isn't a listed channel is ignored."""
+    fields = {k: v for k, v in fields.items() if k in ("name", "enabled", "status")}
     if fields:
         sets = ",".join(f"{k} = ?" for k in fields)
         _run(f"UPDATE channels SET {sets} WHERE url = ?", (*fields.values(), url))

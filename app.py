@@ -1,6 +1,5 @@
 """
-Web server. Run from this folder:
-    uvicorn app:app            -> open http://localhost:8000
+API server: runs the fetch and summary jobs. The UI (web/) is served by Vite and calls /api here.
 """
 import base64
 import json
@@ -9,11 +8,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import PlainTextResponse
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import analysis
@@ -22,17 +19,13 @@ import db
 
 DELAY = 2                 # seconds between videos
 BACKOFF = [60, 180, 600]  # waits after each consecutive rate limit; then the job stops
-OLD_CHANNELS = Path(__file__).with_name("channels.local.txt")  # imported once into the channels table
-NEWEST_PER_CHANNEL = 3    # "Fetch my channels" only takes each channel's newest matching videos
+NEWEST_PER_CHANNEL = 3    # "Fetch my channels" only takes each channel's newest videos
 MAX_AGE_DAYS = 7          # ...uploaded in the last this many days
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")      # fine-grained token: Contents read/write on SUMMARIES_REPO only
 SUMMARIES_REPO = os.environ.get("SUMMARIES_REPO", "")  # e.g. me/yt_summaries; each summary run adds one file there
 
 app = FastAPI()
 db.init()
-if OLD_CHANNELS.exists() and not db.channels():
-    for url in core.parse_channels(OLD_CHANNELS.read_text(encoding="utf-8"))[0]:
-        db.add_channel(url)
 # One job at a time, so we never hit YouTube in parallel. counts feed the "Finished" line.
 job = {"running": False, "stop": False, "log": [], "id": 0, "started": 0, "counts": {}}
 
@@ -120,10 +113,10 @@ def fetch_one(ydl, vid, prefix, min_date=""):
         return not wait(DELAY)
 
 
-def run_job(sources, max_new, summarize=False, push=True, newest=0):
+def run_job(urls, max_new, summarize=False, push=True, newest=0):
     """Fetch new videos from each URL, then (if asked) summarise them plus recent ones a past run missed."""
     try:
-        fetched = fetch_all(sources, max_new, newest)
+        fetched = fetch_all(urls, max_new, newest)
         if summarize and not job["stop"]:
             # also videos a past run missed (e.g. Gemini quota ran out), top channels first
             since = time.strftime("%Y-%m-%d", time.localtime(time.time() - MAX_AGE_DAYS * 86400))
@@ -135,21 +128,21 @@ def run_job(sources, max_new, summarize=False, push=True, newest=0):
         finish()
 
 
-def fetch_all(sources, max_new, newest):
-    """sources: (url, title words) pairs. Returns the IDs fetched this run."""
+def fetch_all(urls, max_new, newest):
+    """Fetch the new videos of each URL. Returns the IDs fetched this run."""
     known = db.known_ids(include_old=bool(newest))  # pasted links fetch videos a channel run skipped as old
     fetched = []
     # channel runs (newest set) skip videos older than MAX_AGE_DAYS; pasted links don't
     min_date = time.strftime("%Y%m%d", time.localtime(time.time() - MAX_AGE_DAYS * 86400)) if newest else ""
     with core.new_ydl() as ydl:
         # One URL at a time: list it, fetch its new videos, then the next URL
-        for url, words in sources:
+        for url in urls:
             if job["stop"]:
                 break
-            log(f"Checking {channel_label(url)}" + (f" (titles with: {', '.join(words)})" if words else ""))
+            log(f"Checking {channel_label(url)}")
             meta = {}
             try:
-                found = core.list_video_ids(ydl, url, newest, words, meta, min_date)
+                found = core.list_video_ids(ydl, url, newest, meta, min_date)
             except Exception as e:
                 log(f"Couldn't check {channel_label(url)} ({e})", "error")
                 db.update_channel(url, status="failed")  # ignored if not a saved channel
@@ -292,17 +285,16 @@ def start_fetch(req: FetchRequest):
     urls = core.parse_urls(req.text)
     if not urls:
         raise HTTPException(400, "No URLs found")
-    return start("Fetch pasted URLs", run_job, [(u, ()) for u in urls], req.max_new, req.summarize, req.push)
+    return start("Fetch pasted URLs", run_job, urls, req.max_new, req.summarize, req.push)
 
 
 @app.post("/api/fetch-channels")
 def start_fetch_channels(req: FetchRequest):
     """Like /api/fetch, but for the enabled channels in the channels table (newest videos only)."""
-    sources = [(c["url"], [w.strip() for w in c["title_filter"].split(",") if w.strip()])
-               for c in db.channels() if c["enabled"]]
-    if not sources:
+    urls = [c["url"] for c in db.channels() if c["enabled"]]
+    if not urls:
         raise HTTPException(400, "No channels enabled")
-    return start("Fetch my channels", run_job, sources, req.max_new, req.summarize, req.push, NEWEST_PER_CHANNEL)
+    return start("Fetch my channels", run_job, urls, req.max_new, req.summarize, req.push, NEWEST_PER_CHANNEL)
 
 
 @app.get("/api/channels")
@@ -323,7 +315,6 @@ def add_channels(req: ChannelsRequest):
 
 class ChannelUpdate(BaseModel):
     url: str
-    title_filter: str | None = None
     enabled: bool | None = None
     move: int = 0  # -1 up, +1 down in the list
 
@@ -406,7 +397,7 @@ def video(vid: str):
 
 
 @app.get("/api/export", response_class=PlainTextResponse)
-def export(q: str = "", ids: str = "", full: bool = False, summaries: bool = False, download: bool = False):
+def export(q: str = "", ids: str = "", full: bool = False, summaries: bool = False):
     """Matching (or chosen, ids=a,b,c) transcripts, or their summaries, as one copy-paste friendly text."""
     wanted = set(ids.split(",")) if ids else None
     parts = []
@@ -421,11 +412,4 @@ def export(q: str = "", ids: str = "", full: bool = False, summaries: bool = Fal
         text = v["full_text"] if full else v["filtered_text"]
         if text:
             parts.append(f"===== {v['title']} ({v['upload_date']} | {v['channel']}) =====\n{v['url']}\n{text}")
-    headers = {"Content-Disposition": "attachment; filename=transcripts.txt"} if download else {}
-    return PlainTextResponse("\n\n".join(parts), headers=headers)
-
-
-# Serve the built Svelte app (web/dist) at "/". Must come after the API routes.
-DIST = Path(__file__).with_name("web") / "dist"
-if DIST.exists():
-    app.mount("/", StaticFiles(directory=DIST, html=True), name="web")
+    return PlainTextResponse("\n\n".join(parts))

@@ -2,7 +2,6 @@
 import json
 import re
 import time
-from itertools import islice
 from pathlib import Path
 
 import yt_dlp
@@ -43,14 +42,13 @@ HIT_RES.append(NUMBER_RE)
 
 VIDEO_ID_RE = re.compile(r"(?:[?&]v=|youtu\.be/|/shorts/|/live/)([\w-]{11})")
 
-RATE_LIMIT_SIGNS =("429", "Too Many Requests", "not a bot")
+RATE_LIMIT_SIGNS = ("429", "Too Many Requests", "not a bot")
 GONE_SIGNS = ("Private video", "Video unavailable", "has been removed", "members-only")
 NOT_READY_SIGNS = ("live event will begin", "Premieres in")
 
 YDL_OPTS = {"quiet": True, "no_warnings": True, "skip_download": True, "ignore_no_formats_error": True,
             # rough upload dates ("3 days ago") in channel listings, so old videos are skipped unfetched
             "extractor_args": {"youtubetab": {"approximate_date": [""]}}}
-SCAN_LIMIT = 30  # with a per-channel limit, look at most this far down each listing
 
 
 class RateLimited(Exception):
@@ -100,10 +98,10 @@ def parse_channels(text):
     return list(dict.fromkeys(ok)), bad
 
 
-def list_video_ids(ydl, url, newest=0, words=(), meta=None, min_date=""):
-    """Channel/playlist/video URL -> video IDs (only the first `newest` matches per list if set; listings are
-    newest first). words: keep only videos whose title contains one of them. min_date ("YYYYMMDD"): stop at
-    older videos (listing dates are rough; undated ones are kept). meta (dict): gets the channel name.
+def list_video_ids(ydl, url, newest=0, meta=None, min_date=""):
+    """Channel/playlist/video URL -> video IDs (only the first `newest` per list if set; listings are
+    newest first). min_date ("YYYYMMDD"): stop at older videos (listing dates are
+    rough; undated ones are kept). meta (dict): gets the channel name.
     Only reads the listing, not each video."""
     m = VIDEO_ID_RE.search(url)
     if m and "list=" not in url:  # a single video: ID is in the URL, no request needed
@@ -118,16 +116,15 @@ def list_video_ids(ydl, url, newest=0, words=(), meta=None, min_date=""):
     if "entries" not in info:  # a single video
         return [info["id"]]
     ids = []
-    for e in islice(info["entries"], SCAN_LIMIT if newest else None):
+    for e in info["entries"]:
         if e.get("ie_key") == "Youtube":
             if newest and len(ids) >= newest:
                 break
             if min_date and (e.get("upload_date") or "99999999") < min_date:
                 break  # newest first, so the rest are older too
-            if not words or any(w in (e.get("title") or "") for w in words):
-                ids.append(e["id"])
+            ids.append(e["id"])
         elif e.get("url"):  # channel tab (Videos / Shorts / Live) -> list it too
-            ids += list_video_ids(ydl, e["url"], newest, words, min_date=min_date)
+            ids += list_video_ids(ydl, e["url"], newest, min_date=min_date)
     return list(dict.fromkeys(ids))  # remove duplicates, keep order
 
 
@@ -144,9 +141,8 @@ def pick_track(info):
         candidates += [(auto, k) for k in (f"{lang}-orig", lang) if k in auto]
     for source, key in candidates:
         formats = {f.get("ext"): f["url"] for f in source[key]}
-        for ext in ("json3", "vtt"):
-            if ext in formats:
-                return key, ext, formats[ext]
+        if "json3" in formats:
+            return key, formats["json3"]
     return None
 
 
@@ -157,21 +153,6 @@ def parse_json3(raw):
         text = "".join(s.get("utf8", "") for s in ev.get("segs") or []).strip()
         if text:
             lines.append((ev.get("tStartMs", 0) / 1000, text))
-    return lines
-
-
-def parse_vtt(raw):
-    """VTT captions -> [(start_seconds, text)]"""
-    lines, t = [], 0.0
-    for line in raw.splitlines():
-        line = line.strip()
-        if "-->" in line:
-            parts = [float(p) for p in line.split("-->")[0].strip().replace(",", ".").split(":")]
-            t = sum(p * 60 ** i for i, p in enumerate(reversed(parts)))
-        elif line and not line.startswith(("WEBVTT", "Kind:", "Language:", "NOTE")) and not line.isdigit():
-            line = re.sub(r"<[^>]+>", "", line).strip()  # remove inline tags
-            if line and (not lines or lines[-1][1] != line):
-                lines.append((t, line))
     return lines
 
 
@@ -233,7 +214,7 @@ def fetch_video(ydl, vid, min_date=""):
                 raise NotReady("stream ended under 24h ago, no captions yet")
             v["status"] = "no_captions"
             return v
-        lang, ext, sub_url = track
+        lang, sub_url = track
         raw = ydl.urlopen(sub_url).read().decode("utf-8", errors="replace")
     except NotReady:
         raise
@@ -245,7 +226,7 @@ def fetch_video(ydl, vid, min_date=""):
             v["status"] = "unavailable"
             return v
         raise  # other errors: not stored, so retried next run
-    chunks = to_chunks(parse_json3(raw) if ext == "json3" else parse_vtt(raw))
+    chunks = to_chunks(parse_json3(raw))
     v.update(lang=lang, status="ok",
              full_text=" ".join(c for _, c in chunks), filtered_text=filter_chunks(chunks))
     return v

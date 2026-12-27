@@ -70,8 +70,6 @@ def ask(text, model):
 def summarize(text, progress=print):
     """Transcript text -> (summary dict, model name). One try per model; only if all are busy, wait and
     retry the whole list. Raises Busy if all stay busy, URLError if Google can't be reached."""
-    if not GEMINI_API_KEY:
-        raise RuntimeError("GEMINI_API_KEY not set")
     for wait in (0, *BUSY_WAITS):
         if wait:
             progress(f"All Gemini models busy, retrying in {wait} s…", "warn")
