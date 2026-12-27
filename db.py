@@ -1,4 +1,4 @@
-"""SQLite storage. One file: transcripts.db next to this script. Tables: videos, summaries, channels, logs, schedule, prompt."""
+"""SQLite storage. One file: transcripts.db next to this script. Tables: videos, summaries, channels, logs, schedule, prompt, events."""
 import json
 import os
 import sqlite3
@@ -57,6 +57,83 @@ def init():
     _run("CREATE TABLE IF NOT EXISTS prompt (id INTEGER PRIMARY KEY, text TEXT)")
     if not _run("SELECT 1 FROM schedule"):
         _run("INSERT INTO schedule DEFAULT VALUES")
+    # When things last happened: run_ok, run_failed, schedule_changed, backup, backup_failed, update. note: the reason, if any.
+    _run("CREATE TABLE IF NOT EXISTS events (name TEXT PRIMARY KEY, time REAL, note TEXT)")
+    if not event("schedule_changed"):
+        set_event("schedule_changed")
+
+
+def event(name):
+    """{name, time, note}, or None if it never happened."""
+    rows = _run("SELECT * FROM events WHERE name = ?", (name,))
+    return rows[0] if rows else None
+
+
+def set_event(name, note="", t=None):
+    _run("INSERT OR REPLACE INTO events (name, time, note) VALUES (?,?,?)", (name, t or time.time(), note))
+
+
+def clear_event(name):
+    _run("DELETE FROM events WHERE name = ?", (name,))
+
+
+# --- backups (used by upkeep.py) ---
+
+def check(path):
+    """Raises an error if path isn't a healthy copy of this app's database."""
+    con = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        con.execute("SELECT id FROM videos LIMIT 1")
+        found = con.execute("PRAGMA quick_check").fetchone()[0]
+        if found != "ok":
+            raise ValueError(f"Damaged database: {found}")
+    finally:
+        con.close()
+
+
+def copy(source, target):
+    """Copy a whole database into another file, safely even while the app uses it."""
+    check(source)
+    a, b = sqlite3.connect(source), sqlite3.connect(target)
+    try:
+        a.backup(b)
+    finally:
+        a.close()
+        b.close()
+
+
+# What goes in the small backup. Videos without their text, and only ones that are finished with:
+# a transcript still waiting for its summary is left out, so it is fetched again after a restore.
+EXPORT = {
+    "channels": "SELECT * FROM channels",
+    "prompt": "SELECT * FROM prompt",
+    "schedule": "SELECT * FROM schedule",
+    "summaries": "SELECT * FROM summaries",
+    "videos": """SELECT id, url, title, channel, upload_date, lang, status, fetched_at FROM videos
+                 WHERE status != 'ok' OR id IN (SELECT video_id FROM summaries)""",
+}
+
+
+def export_data():
+    return {table: _run(sql + (" ORDER BY 1" if table != "schedule" else "")) for table, sql in EXPORT.items()}
+
+
+def import_data(data):
+    """Put export_data() back. Videos already here are left alone, as they may have their text. All or nothing."""
+    con = sqlite3.connect(DB_PATH)
+    try:
+        with con:  # one transaction
+            con.execute("DELETE FROM schedule")
+            for table in EXPORT:
+                columns = {c[1] for c in con.execute(f"PRAGMA table_info({table})")}
+                for row in data[table]:
+                    row = {k: v for k, v in row.items() if k in columns}
+                    if table == "videos":
+                        row = {"full_text": "", "filtered_text": ""} | row
+                    con.execute(f"INSERT OR {'IGNORE' if table == 'videos' else 'REPLACE'} INTO {table} "
+                                f"({','.join(row)}) VALUES ({','.join('?' * len(row))})", list(row.values()))
+    finally:
+        con.close()
 
 
 def prompt():

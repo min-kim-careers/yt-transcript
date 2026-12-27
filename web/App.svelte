@@ -26,17 +26,19 @@
   const grouped = $derived(sortBy !== "newest")
   const byChannel = $derived(sortBy === "channel")
   let expanded = $state(saved.expanded ?? {}) // video group key -> true when unfolded
+  let dismissed = $state(saved.dismissed ?? "") // problem message closed by the user; a new one shows again
   let sections = $state(saved.sections ?? {}) // which foldable sections are open
   let tab = $state(saved.tab ?? "urls") // open tab in Fetch: "urls", "channels" or "schedule"
   $effect(() => {
     try {
-      localStorage.setItem("ui", JSON.stringify({ opts, sortBy, expanded, sections, tab }))
+      localStorage.setItem("ui", JSON.stringify({ opts, sortBy, expanded, sections, tab, dismissed }))
     } catch {}
   })
 
   // --- state ---
   let urlText = $state("") // URLs pasted for a manual fetch
   let has = $state({ ai: true, github: true }) // which keys the server has; features without one are greyed out
+  let problem = $state("") // something went wrong while nobody was looking, e.g. the last run failed
   let running = $state(false) // is a job running on the server
   let job = $state("") // which job this page started: "urls", "channels" or "summarize"
   let started = $state(0) // when the running job started (ms, from the server)
@@ -148,6 +150,7 @@
     if (!s.running) job = ""
     running = s.running
     has = s.has
+    problem = s.problem
     log = lines
     pollTimer = setTimeout(poll, running ? 1000 : 30000)
   }
@@ -455,7 +458,7 @@
 {#snippet githubFields()}
   <Input aria-label="GitHub repo" placeholder="Repo, e.g. you/summaries" autocapitalize="off" bind:value={githubRepo} />
   <Input type="password" autocomplete="off" aria-label="GitHub token" placeholder="Paste your GitHub token" bind:value={githubKey} />
-  <p class={muted}>Allow the token to use only this repo, with Contents: read and write.</p>
+  <p class={muted}>Allow the token to use only this repo, with Contents: read and write. If the repo is private, a daily backup of your summaries, channels, prompt and schedule goes there too.</p>
 {/snippet}
 
 {#snippet fold(key, title)}
@@ -469,23 +472,17 @@
 <main class="mx-auto my-6 max-w-4xl space-y-8 px-4 font-sans">
   <div class="flex items-center justify-between">
     <h1 class="text-xl font-bold">YT Transcripts</h1>
-    <!-- folds every section and video group; settings like Max new stay -->
-    <div class="flex gap-1">
     <Button variant="ghost" class={muted} onclick={openSettings}>Settings</Button>
-    <Button variant="ghost" class={muted} onclick={() => ((sections = { fetch: false, log: false, videos: false }), (expanded = {}), (shown = 1))}
-      >Collapse all</Button
-    >
-    </div>
   </div>
 
-  <section class="space-y-3">
-    <div class={heading}>
-      {@render fold("fetch", "Fetch")}
-      {#if running}
-        <Button variant="destructive" size="sm" onclick={stopFetch}>{@render spinner()} Stop</Button>
-      {/if}
+  {#if problem && problem !== dismissed}
+    <div role="alert" class="flex items-start gap-3 rounded-xl bg-warning/12 py-2 pr-2 pl-4 text-sm text-warning">
+      <p class="min-w-0 flex-1 py-1 break-words">⚠ {problem}</p>
+      <Button variant="ghost" size="icon-sm" title="Hide" onclick={() => (dismissed = problem)}><X /></Button>
     </div>
-    {#if sections.fetch !== false}
+  {/if}
+
+  <section class="space-y-3">
     {#if !has.ai || !has.github}
       <p class="text-sm {muted}">
         {has.ai ? "" : "Summaries need an AI key. "}{has.github ? "" : "Sending to GitHub needs a token. "}
@@ -591,14 +588,17 @@
         {/if}
       </Tabs.Content>
     </Tabs.Root>
-    {/if}
   </section>
 
   {#if running || log.length}
     <section class="space-y-3">
       <div class={heading}>
         {@render fold("log", "Log")}
-        <Button variant="ghost" size="sm" class={muted} disabled={running} onclick={clearLog}>Clear</Button>
+        {#if running}
+          <Button variant="destructive" size="sm" onclick={stopFetch}>{@render spinner()} Stop</Button>
+        {:else}
+          <Button variant="ghost" size="sm" class={muted} onclick={clearLog}>Clear</Button>
+        {/if}
       </div>
       {#if sections.log !== false}
       {#if running}

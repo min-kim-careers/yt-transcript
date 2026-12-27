@@ -1,5 +1,6 @@
 # Data: fetched transcripts are the creators' content, never commit them
 *.db
+backups/
 data/
 
 # Dependencies / build output

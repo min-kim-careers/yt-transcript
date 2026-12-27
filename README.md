@@ -15,6 +15,7 @@ schedule → yt-dlp: new videos from saved channels → transcript → SQLite
 - **Choice of AI:** Gemini, OpenAI, Claude or OpenRouter, each with optional backup models. No extra packages.
 - **Your own prompt:** change what summaries contain in Settings.
 - **Versioned prompts:** a prompt change re-summarises only stale videos.
+- **Looks after itself:** daily backups, tested yt-dlp updates, and a banner when a run fails.
 - **Web UI** to manage channels, browse transcripts and watch the job log.
 
 Stack: Python, FastAPI, yt-dlp, SQLite, Gemini API, Svelte 5, Tailwind, Docker Compose.
@@ -30,6 +31,22 @@ docker compose -f compose.dev.yml up -d    # http://localhost:5173
 ```
 
 Add keys under **Settings** in the app, or in `.env`: `GEMINI_API_KEY` (free from Google AI Studio). Optional: `GITHUB_TOKEN` (fine-grained, Contents read/write on one repo) and `SUMMARIES_REPO` to publish summaries. Optional `keywords.local.txt` (one per line) for the transcript filter.
+
+## Backups and updates
+
+**Every day:**
+- A full copy of the database goes to `backups/` on this computer. The last 7 are kept.
+- If you set up a **private** GitHub repo, your summaries, channels, prompt and schedule go there as `backup/app-data.json`. Transcripts and keys are never included. Nothing is uploaded to a public repo.
+
+**To restore** a copy from `backups/`, or `app-data.json` after downloading it into this folder:
+
+```bash
+docker compose -f compose.dev.yml exec api python upkeep.py restore backups/transcripts-2026-12-28.db
+```
+
+What you had before is saved in `backups/` first. After restoring `app-data.json`, summaries are back but their transcripts are empty. To get one back, delete the video and fetch it again.
+
+**yt-dlp** updates when the container starts and once a week. If a new version doesn't load, the app goes back to the old one. Otherwise it quits, and Docker starts it again with the new version.
 
 ## Security
 
@@ -52,7 +69,7 @@ Add keys under **Settings** in the app, or in `.env`: `GEMINI_API_KEY` (free fro
 
 **Not protected**
 - If you open the app to your network, every device on it has full access and can replace your keys, over unencrypted `http`.
-- `.env`, `secrets.json` and `transcripts.db` are not encrypted.
+- `.env`, `secrets.json`, `transcripts.db` and `backups/` are not encrypted.
 - Full transcripts go to the AI service you choose when you summarise. Some may use them to improve their products, most often on free plans, so check the one you choose. Summaries and error logs go to your GitHub repo if you set one up, so make it private.
 
 If a key leaks, revoke it where you made it first, then save a new one in Settings or `.env`.

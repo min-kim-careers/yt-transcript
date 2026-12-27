@@ -5,6 +5,7 @@ import base64
 import json
 import os
 import re
+import signal
 import threading
 import time
 import urllib.error
@@ -22,6 +23,7 @@ import analysis
 import core
 import db
 import keys
+import upkeep
 
 DELAY = 2                 # seconds between videos
 BACKOFF = [60, 180, 600]  # waits after each consecutive rate limit; then the job stops
@@ -66,13 +68,19 @@ def duration(seconds):
     return f"{m} min {s} s" if m else f"{s} s"
 
 
-def finish():
-    """Last steps of every job: report errors, then a one-line summary."""
+def finish(channel_run=False):
+    """Last steps of every job: report errors, then a one-line summary. Channel runs also feed problem()."""
     report_errors()
     c = job["counts"]
     log(f"Finished: {c.get('new', 0)} new videos, {c.get('summarised', 0)} summarised, "
         f"{c.get('errors', 0)} errors ({duration(time.time() - job['started'])})",
         "error" if c.get("errors") else "ok")
+    if channel_run and c.get("errors"):
+        first = next(l["msg"] for l in job["log"] if l["level"] == "error")
+        db.set_event("run_failed", f"The channel run on {day_text(job['started'])} had a problem: {first[:200]}")
+    elif channel_run and not job["stop"]:
+        db.set_event("run_ok")
+        db.clear_event("run_failed")
     job["running"] = False
 
 
@@ -148,8 +156,10 @@ def run_job(urls, max_new, summarize=False, push=True, newest=0):
             if ids:
                 log(f"Summarising {len(ids)} video(s)")
                 push_summaries(summarize_all(ids), push)
+    except Exception as e:
+        log(f"The run stopped: {e}", "error")
     finally:
-        finish()
+        finish(channel_run=bool(newest))
 
 
 def fetch_all(urls, max_new, newest):
@@ -211,6 +221,8 @@ def fetch_all(urls, max_new, newest):
 def run_summaries(ids, push=True):
     try:
         push_summaries(summarize_all(ids), push)
+    except Exception as e:
+        log(f"The job stopped: {e}", "error")
     finally:
         finish()
 
@@ -255,12 +267,7 @@ def summarize_all(ids):
 def upload(suffix, text, message):
     """Add one new file to SUMMARIES_REPO, named by UTC time (never overwritten). Returns its path."""
     path = time.strftime("%Y-%m-%d_%H%M%S", time.gmtime()) + suffix
-    body = {"message": message, "content": base64.b64encode(text.encode()).decode()}
-    req = urllib.request.Request(f"https://api.github.com/repos/{keys.get('SUMMARIES_REPO')}/contents/{path}",
-                                 data=json.dumps(body).encode(), method="PUT", headers={
-                                     "Authorization": f"Bearer {keys.get('GITHUB_TOKEN')}", "User-Agent": "yt_transcript",
-                                     "Accept": "application/vnd.github+json"})
-    urllib.request.urlopen(req, timeout=30).close()
+    upkeep.github(f"/contents/{path}", {"message": message, "content": base64.b64encode(text.encode()).decode()})
     return path
 
 
@@ -350,8 +357,55 @@ def due_times(s):
             for t in s["times"].split(",") if t]
 
 
+def problem():
+    """What the user should know about, for the top of the page. "" if all is well."""
+    if e := db.event("run_failed"):
+        return e["note"]
+    s = db.schedule()
+    since = max(e["time"] for name in ("run_ok", "schedule_changed") if (e := db.event(name)))
+    if s["enabled"] and any(since < d.timestamp() < days_ago(2) for d in due_times(s)):
+        return f"No successful run since {day_text(since)}. Check the log."
+    if e := db.event("backup_failed"):
+        return e["note"]
+    return ""
+
+
+def day_text(t):
+    return f"{datetime.fromtimestamp(t, ZoneInfo(db.schedule()['timezone'])):%a %d %b, %H:%M}"
+
+
+def older_than(name, days):
+    e = db.event(name)
+    return not e or e["time"] < days_ago(days)
+
+
+def look_after():
+    """Daily backup and weekly yt-dlp update, while no job runs. Called from run_schedule."""
+    if job["running"]:
+        return
+    if older_than("backup", 1):
+        db.set_event("backup")  # first, so a failing backup is tried once a day, not all the time
+        try:
+            upkeep.backup_here()
+            where = "on this computer"
+            if keys.get("GITHUB_TOKEN") and keys.get("SUMMARIES_REPO"):
+                where += " and GitHub" if upkeep.backup_github() else " only: the GitHub repo is public"
+            log(f"Backed up {where}")
+            db.clear_event("backup_failed")
+        except Exception as e:
+            db.set_event("backup_failed", f"The backup failed on {day_text(time.time())}: {http_reason(e)}")
+            log(f"Couldn't back up: {http_reason(e)}", "warn")
+    # RESTARTS is set in compose.dev.yml: Docker starts the app again after it quits, which loads the new yt-dlp
+    if os.environ.get("RESTARTS") and older_than("update", 7):
+        with start_lock:  # no job can start while files are being replaced
+            if not job["running"] and upkeep.update(log):
+                os.kill(os.getppid(), signal.SIGTERM)  # uvicorn's main process (this one is its --reload child)
+                time.sleep(60)  # wait here to be stopped
+
+
 def run_schedule():
-    """Start a channel run at each scheduled time. If the app was off or busy then, run once as soon as it can."""
+    """Start a channel run at each scheduled time. If the app was off or busy then, run once as soon as it can.
+    Also looks after backups and updates, in the same thread so an update can't cut off a run that is starting."""
     while True:
         try:
             s = db.schedule()
@@ -362,7 +416,13 @@ def run_schedule():
                 fetch_channels(FetchRequest(max_new=s["max_new"], summarize=s["summarize"], push=s["push"]),
                                "Scheduled run" + (f" (late, was due {due[-1]:%a %H:%M})" if late else ""))
         except Exception as e:
-            log(f"Scheduled run skipped ({e})", "warn")
+            why = getattr(e, "detail", e)
+            log(f"Scheduled run skipped ({why})", "warn")
+            db.set_event("run_failed", f"The scheduled run on {day_text(time.time())} didn't start: {why}")
+        try:
+            look_after()
+        except Exception as e:
+            log(f"Backup or update check failed ({e})", "warn")
         time.sleep(20)
 
 
@@ -401,6 +461,7 @@ def update_schedule(req: ScheduleUpdate):
         new["times"] = ",".join(times)
     if new.keys() & {"enabled", "days", "times", "timezone"}:
         new["last_run"] = time.time()  # so a time that has already passed waits for its next turn
+        db.set_event("schedule_changed")
     db.update_schedule(**new)
     return get_schedule()
 
@@ -466,8 +527,9 @@ def stop():
 
 @app.get("/api/status")
 def status():
-    """The current job, plus which keys are set (yes/no only, never the keys), so the UI can grey out the rest."""
-    return job | {"has": {"ai": analysis.ready(), "github": bool(keys.get("GITHUB_TOKEN") and keys.get("SUMMARIES_REPO"))}}
+    """The current job, any problem to show, plus which keys are set (yes/no only, never the keys), so the UI can grey out the rest."""
+    return job | {"has": {"ai": analysis.ready(), "github": bool(keys.get("GITHUB_TOKEN") and keys.get("SUMMARIES_REPO"))},
+                  "problem": problem()}
 
 
 @app.get("/api/settings")

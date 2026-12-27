@@ -8,9 +8,10 @@ services:
     volumes:
       - .:/app
       - pip-cache:/root/.cache/pip   # makes the pip install on each start fast
-    command: sh -c "pip install -q -r requirements.txt && uvicorn app:app --host 0.0.0.0 --reload"
+    command: sh -c "pip install -q -r requirements.txt && { python upkeep.py update; uvicorn app:app --host 0.0.0.0 --reload; }"
     # no ports: only reached by web, via the Docker network (http://api:8000)
     environment:
+      RESTARTS: "1"   # Docker starts the app again when it quits, so it may quit to load a new yt-dlp
       BIND: ${BIND:-127.0.0.1}                   # lets the Settings page say who can open the app
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}        # from .env (not committed)
       GEMINI_MODELS: ${GEMINI_MODELS:-gemini-flash-latest,gemini-flash-lite-latest}
