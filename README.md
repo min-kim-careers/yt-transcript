@@ -60,8 +60,8 @@ I designed it, reviewed every change and run it. Most of the code was written wi
 You need [Docker](https://docs.docker.com/get-started/get-docker/).
 
 ```bash
-git clone https://github.com/min-kim-careers/yt_transcript
-cd yt_transcript
+git clone https://github.com/min-kim-careers/yt-transcript
+cd yt-transcript
 docker compose -f compose.dev.yml up -d
 ```
 
