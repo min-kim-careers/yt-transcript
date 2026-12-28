@@ -36,8 +36,5 @@ POST /api/fetch {text, max_new, summarize, push} · POST /api/fetch-channels {ma
 - When showing changes, show only changed files/diffs, never unchanged files.
 - Be concise.
 
-## Status
-Fetching is in daily use. Summaries are new: check them against the transcript before trusting them.
-
 ## Later (not now)
 Dashboards.
