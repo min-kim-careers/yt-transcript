@@ -31,6 +31,7 @@ POST /api/fetch {text, max_new, summarize, push} · POST /api/fetch-channels {ma
 ## Conventions
 - Keep code minimal and readable; the owner wants to understand every line.
 - Root stays flat; only `web/` is a subfolder.
+- Never create files outside this project folder (no backups or copies in the home folder).
 - pnpm, not npm. Plain Svelte, not SvelteKit (move to SvelteKit + adapter-static only when multiple pages are needed).
 - When showing changes, show only changed files/diffs, never unchanged files.
 - Be concise.
