@@ -2,6 +2,7 @@
   import { flip } from "svelte/animate"
   import { dragHandle, dragHandleZone } from "svelte-dnd-action"
   import * as DropdownMenu from "$lib/ui/dropdown-menu"
+  import * as Pagination from "$lib/ui/pagination"
   import * as Table from "$lib/ui/table"
   import * as Tabs from "$lib/ui/tabs"
   import { Button } from "$lib/ui/button"
@@ -14,6 +15,8 @@
   import Copy from "@lucide/svelte/icons/copy"
   import Ellipsis from "@lucide/svelte/icons/ellipsis"
   import GripVertical from "@lucide/svelte/icons/grip-vertical"
+  import Trash from "@lucide/svelte/icons/trash-2"
+  import SettingsIcon from "@lucide/svelte/icons/settings"
   import X from "@lucide/svelte/icons/x"
 
   // --- UI settings remembered in this browser ---
@@ -28,22 +31,27 @@
   let sortBy = $state(["newest", "day", "channel"].includes(saved.sortBy) ? saved.sortBy : "channel")
   const grouped = $derived(sortBy !== "newest")
   const byChannel = $derived(sortBy === "channel")
+  // videos on a page, or fetch days on a page when grouped
+  const pageSizes = { videos: [20, 50, 100], days: [7, 14, 30] }
+  let perPage = $state(Object.fromEntries(Object.entries(pageSizes).map(([k, sizes]) => [k, sizes.includes(saved.perPage?.[k]) ? saved.perPage[k] : sizes[0]])))
   let expanded = $state(saved.expanded ?? {}) // video group key -> true when unfolded
   let dismissed = $state(saved.dismissed ?? "") // problem message closed by the user; a new one shows again
-  let sections = $state(saved.sections ?? {}) // which foldable sections are open
-  let tab = $state(saved.tab ?? "urls") // open tab in Fetch: "urls", "channels" or "schedule"
+  let tab = $state(saved.tab ?? "urls") // open tab at the top: "urls", "channels", "schedule" or "log"
+  let seenLog = $state(saved.seenLog ?? 0) // newest log line when the Log tab was last open
   $effect(() => {
     try {
-      localStorage.setItem("ui", JSON.stringify({ opts, sortBy, expanded, sections, tab, dismissed }))
+      localStorage.setItem("ui", JSON.stringify({ opts, sortBy, perPage, expanded, tab, seenLog, dismissed }))
     } catch {}
   })
 
   // --- state ---
   let urlText = $state("") // URLs pasted for a manual fetch
   let has = $state({ ai: true, github: true }) // which keys the server has; features without one are greyed out
+  let lastFetch = $state(null) // the last channel run: {name: "run_ok" or "run_failed", time}, null if never
   let problem = $state("") // something went wrong while nobody was looking, e.g. the last run failed
   let running = $state(false) // is a job running on the server
   let job = $state("") // which job this page started: "urls", "channels" or "summarize"
+  let checking = $state(false) // is the running job checking newly added channels
   let started = $state(0) // when the running job started (ms, from the server)
   let now = $state(Date.now()) // updated each poll, for the elapsed time
   let busy = $state("") // button waiting for the server, e.g. "copy"
@@ -54,7 +62,8 @@
   let open = $state(null) // video being viewed, with text
   let viewMode = $state("filtered") // viewer: summary, filtered or full text
   let selected = $state([]) // ids ticked for copying together
-  let shown = $state(1) // list pages shown: 50 videos each, or 14 fetch days each when grouped
+  let wantedPage = $state(1) // page of the video list last asked for
+  let listTop = $state() // the row above the video list, scrolled to when the page changes
   let channels = $state([]) // saved channels for "Fetch my channels"
   let settings = $state(null) // which keys are set (never the keys), loaded when the Settings popup opens
   let showSettings = $state(false)
@@ -69,6 +78,7 @@
   let schedule = $state(null) // schedule settings, kept on the server
   const timezones = [...new Set(["Australia/Melbourne", "Asia/Seoul", ...Intl.supportedValuesOf("timeZone")])]
   let chText = $state("") // channel links to add
+  let chFilter = $state("") // text typed in the My channels filter
   let chResult = $state("") // result of the last Add
 
   // fetched_at is UTC "2026-11-16 08:15:59" -> local date "2026-11-16"
@@ -99,11 +109,22 @@
   }
   const sorted = $derived([...videos].sort(grouped ? sorters.fetched : sorters.newest))
   const days = $derived([...new Set(sorted.map(fetchDay))]) // newest first when grouped
-  const visible = $derived(
-    grouped
-      ? sorted.filter((v) => days.indexOf(fetchDay(v)) < 14 * shown)
-      : sorted.slice(0, 50 * shown),
-  )
+  const unit = $derived(grouped ? "days" : "videos") // what pages count
+  const total = $derived(grouped ? days.length : sorted.length)
+  const page = $derived(Math.min(wantedPage, Math.max(1, Math.ceil(total / perPage[unit])))) // the last page if the list got shorter
+  const from = $derived((page - 1) * perPage[unit])
+  const to = $derived(Math.min(from + perPage[unit], total))
+  // videos on this page
+  const visible = $derived.by(() => {
+    if (!grouped) return sorted.slice(from, to)
+    const pageDays = days.slice(from, to)
+    return sorted.filter((v) => pageDays.includes(fetchDay(v)))
+  })
+  const offPage = $derived(selected.filter((id) => !visible.some((v) => v.id === id)).length) // ticked, but not on this page
+  function goToPage(n) {
+    wantedPage = n
+    listTop?.scrollIntoView({ block: "start" })
+  }
   // "Recently fetched" groups: day, and day|channel. Folded until clicked.
   const toggle = (key) => (expanded[key] = !expanded[key])
   const chKey = (v) => fetchDay(v) + "|" + v.channel
@@ -147,14 +168,17 @@
     if (lines.at(-1)?.id !== log.at(-1)?.id) { // something happened: refresh the list and the next run time
       loadVideos()
       loadSchedule()
+      if (s.checking) loadChannels() // show each result as it comes
     }
     now = Date.now()
     started = s.started * 1000
     if (!s.running) job = ""
-    if (running && !s.running && !dragging) loadChannels() // a run just ended: new counts
+    if (running && !s.running) loadChannels() // a run just ended: new counts
     running = s.running
+    checking = s.running && s.checking
     has = s.has
     problem = s.problem
+    lastFetch = s.last_fetch
     log = lines
     pollTimer = setTimeout(poll, running ? 1000 : 30000)
   }
@@ -197,7 +221,9 @@
 
   async function loadChannels() {
     await saving
-    channels = (await getJson("/api/channels")).map((c) => ({ ...c, id: c.url })) // the drag library needs an id
+    const list = await getJson("/api/channels")
+    if (dragging) return // would drop the row being dragged
+    channels = list.map((c) => ({ ...c, id: c.url })) // the drag library needs an id
     order = channels.map((c) => c.url)
   }
 
@@ -266,7 +292,9 @@
     chResult = `Added ${r.added} · already listed ${r.existing}` +
       (r.rejected.length ? ` · not a channel ${r.rejected.length}: ${r.rejected.join(", ")}` : "")
     if (!r.rejected.length) chText = ""
+    chFilter = "" // so the new ones show
     loadChannels()
+    poll() // shows the check of the new ones
   }
 
   async function updateChannel(url, fields) {
@@ -275,11 +303,11 @@
   }
 
   async function toggleAllChannels(on) {
-    for (const c of channels.filter((c) => !!c.enabled !== on)) await sendJson("/api/channels", "PATCH", { url: c.url, enabled: on })
+    for (const c of chShown.filter((c) => !!c.enabled !== on)) await sendJson("/api/channels", "PATCH", { url: c.url, enabled: on })
     loadChannels()
   }
 
-  let dragging = false // a refresh would drop the row being dragged
+  let dragging = false
   let order = [] // channel links in the order the server has them
   let saving = Promise.resolve() // moves are sent one at a time, so they can't arrive out of order
 
@@ -303,9 +331,11 @@
     loadChannels()
   }
 
-  async function removeAllChannels() {
-    if (!confirm(`Remove all ${channels.length} channels from this list? Saved videos and summaries stay.`)) return
-    for (const c of channels) await fetch(`/api/channels?url=${encodeURIComponent(c.url)}`, { method: "DELETE" })
+  async function removeSelected() {
+    const picked = chShown.filter((c) => c.enabled)
+    const what = picked.length > 5 ? `${picked.length} channels` : picked.map((c) => c.name || c.url.split("/")[3]).join(", ")
+    if (!confirm(`Remove ${what}? Saved videos and summaries stay.`)) return
+    for (const c of picked) await fetch(`/api/channels?url=${encodeURIComponent(c.url)}`, { method: "DELETE" })
     loadChannels()
   }
 
@@ -355,14 +385,31 @@
   let logBox = $state() // the log <pre>, scrolled to the newest line when one arrives
   const lastLogId = $derived(log.at(-1)?.id)
   $effect(() => {
-    if (lastLogId && logBox) logBox.scrollTop = logBox.scrollHeight
+    if (tab !== "log" || !lastLogId) return
+    seenLog = lastLogId
+    if (logBox) logBox.scrollTop = logBox.scrollHeight
   })
+  // the last job had an error, and the Log tab hasn't been open since
+  const newError = $derived(!running && log.slice(log.findLastIndex((l) => l.level === "job") + 1).some((l) => l.level === "error" && l.id > seenLog))
+
+  // unix time -> "today, 12:00 pm", "yesterday, 12:00 pm" or "Tue 29 Dec, 12:00 pm", in this browser's time zone
+  function whenText(time) {
+    const d = new Date(time * 1000), yesterday = new Date(now)
+    yesterday.setDate(yesterday.getDate() - 1)
+    const day = d.toDateString() === new Date(now).toDateString() ? "today"
+      : d.toDateString() === yesterday.toDateString() ? "yesterday"
+      : d.toLocaleDateString("en-AU", { weekday: "short", day: "numeric", month: "short" })
+    return `${day}, ${d.toLocaleTimeString("en-AU", { hour: "numeric", minute: "2-digit" })}`
+  }
 
   // "2026-12-29" -> "29 Dec", with the year if it isn't this year
   const shortDate = (d) =>
     d ? new Date(d).toLocaleDateString("en-AU", { day: "numeric", month: "short", year: d.startsWith(new Date().getFullYear()) ? undefined : "numeric", timeZone: "UTC" }) : ""
 
-  const channelsOn = $derived(channels.filter((c) => c.enabled).length)
+  // channels matching the filter, by name or link. Select all and the bin only touch these
+  const chFind = $derived(chFilter.trim().toLowerCase())
+  const chShown = $derived(chFind ? channels.filter((c) => `${c.name} ${c.url}`.toLowerCase().includes(chFind)) : channels)
+  const chShownOn = $derived(chShown.filter((c) => c.enabled).length)
 
   const elapsed = $derived.by(() => {
     const sec = Math.max(0, Math.round((now - started) / 1000))
@@ -370,7 +417,8 @@
   })
 
   function toggleAll(on) {
-    selected = on ? videos.map((v) => v.id) : []
+    const ids = visible.map((v) => v.id) // this page only; ticks on other pages stay
+    selected = on ? [...new Set([...selected, ...ids])] : selected.filter((id) => !ids.includes(id))
   }
 
   async function deleteVideos(ids) {
@@ -385,19 +433,18 @@
   // reusable Tailwind class strings
   // colours are named in app.css: primary = actions, on or picked; destructive = delete or stop
   const link = "text-primary underline-offset-4 hover:underline"
-  const tabBtn = "sm:px-3 data-active:text-primary!" // !: also while hovered
+  const tabBtn = "px-1 sm:px-3 data-active:text-primary!" // !: also while hovered
   const picked = "border-primary/25 bg-primary/12 text-primary hover:bg-primary/20 hover:text-primary dark:border-primary/25 dark:bg-primary/12 dark:hover:bg-primary/20" // a chosen day or time
   const muted = "text-muted-foreground"
   const box = "whitespace-pre-wrap rounded-lg bg-muted p-3 text-sm overflow-auto"
-  const card = "flex flex-col gap-3 rounded-xl border bg-card p-3 sm:p-4" // boxes in Settings
+  const card = "flex flex-col gap-3 rounded-xl border bg-card p-3 sm:p-4" // the panels, and boxes in Settings
   const tabBox = card + " h-110 flex-none md:h-84" // every tab is the same height, so the page doesn't jump
-  // My channels table. Phone: tick, handle, name, latest, menu. Wider: also saved and relevant
-  const chRow = "grid items-center gap-x-2 px-2 grid-cols-[1rem_2.5rem_minmax(0,1fr)_5.5rem_1.75rem] sm:grid-cols-[1rem_2.5rem_minmax(0,1fr)_5.5rem_4rem_5.5rem_1.75rem]"
+  // My channels table. Phone: handle, number, tick, name, latest, menu. Wider: also relevant
+  const chRow = "grid items-center gap-x-2 px-2 grid-cols-[1.75rem_1.25rem_1rem_minmax(0,1fr)_5.5rem_1.75rem] sm:grid-cols-[1.75rem_1.25rem_1rem_minmax(0,1fr)_5.5rem_4.5rem_1.75rem]"
   const chHead = `h-auto p-0 font-normal ${muted}`
   const chNum = `p-0 text-right tabular-nums ${muted}`
   const setRow = "flex flex-auto shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 py-2" // one setting in Schedule
   const runBtn = "w-full sm:w-auto" // full width on a phone
-  const heading = "flex min-h-8 items-center justify-between border-b pb-1"
   const check = "inline-flex items-center gap-2 text-sm whitespace-nowrap" // tick box with its label
   const logColors = {
     job: "mt-3 font-semibold text-primary first:mt-0",
@@ -419,7 +466,7 @@
 
 <!-- bottom of each Fetch tab: options for that kind of run only. o: the values, set: saves changed ones. Ones that can't work show as off,
      but your choice is kept for when they can -->
-{#snippet runOptions(o, set)}
+{#snippet runOptions(o, set, runButton)}
   <div class="flex shrink-0 flex-wrap items-center justify-end gap-x-3 gap-y-2 border-t pt-3 sm:gap-x-4">
     <span class="w-full sm:mr-auto sm:w-auto {muted}">These apply to this tab only</span>
     <label class={check} title="Most new videos per run. 0 = no limit">Max new
@@ -427,6 +474,7 @@
         onchange={(e) => (e.target.value ? set({ max_new: Math.max(0, Math.round(+e.target.value)) }) : (e.target.value = o.max_new))} /></label>
     <label class={check}><Checkbox disabled={!has.ai} bind:checked={() => !!o.summarize && has.ai, (on) => set({ summarize: on })} />Summarize</label>
     {@render pushOption(o, set, !!o.summarize)}
+    {@render runButton?.()}
   </div>
 {/snippet}
 {#snippet pushOption(o, set, summarizing)}
@@ -525,18 +573,10 @@
   <p class={muted}>The token lasts up to a year. The app tells you when it stops working.</p>
 {/snippet}
 
-{#snippet fold(key, title)}
-  <h2 class="flex-1">
-    <button class="w-full text-left text-sm font-semibold uppercase tracking-wide {muted}" onclick={() => (sections[key] = sections[key] === false)}
-      >{sections[key] === false ? "▸" : "▾"} {title}</button
-    >
-  </h2>
-{/snippet}
-
-<main class="mx-auto my-6 max-w-4xl space-y-8 px-4 font-sans">
+<main class="mx-auto my-6 max-w-4xl space-y-4 px-4 font-sans">
   <div class="flex items-center justify-between">
     <h1 class="text-xl font-bold">YT Transcripts</h1>
-    <Button variant="ghost" class={muted} onclick={openSettings}>Settings</Button>
+    <Button variant="ghost" size="icon" class="size-10 {muted}" title="Settings" aria-label="Settings" onclick={openSettings}><SettingsIcon class="size-5" /></Button>
   </div>
 
   {#if problem && problem !== dismissed}
@@ -554,6 +594,7 @@
       </p>
     {/if}
     <Tabs.Root bind:value={tab}>
+      <div class="flex flex-wrap items-center justify-between gap-2">
       <Tabs.List class="w-full sm:w-fit">
         <Tabs.Trigger value="urls" class={tabBtn}>Paste URLs</Tabs.Trigger>
         <Tabs.Trigger value="channels" class={tabBtn}>My channels</Tabs.Trigger>
@@ -561,7 +602,15 @@
           Schedule
           {#if schedule?.enabled}<span class="size-1.5 rounded-full bg-primary" title="On"></span>{/if}
         </Tabs.Trigger>
+        <Tabs.Trigger value="log" class={tabBtn}>
+          Log
+          {#if running}<span class="size-1.5 animate-pulse rounded-full bg-primary" title="Working"></span>
+          {:else if newError}<span class="size-1.5 rounded-full bg-destructive" title="Something went wrong"></span>{/if}
+        </Tabs.Trigger>
       </Tabs.List>
+      <!-- here so it can be reached from every tab -->
+      {#if running}<Button variant="destructive" size="sm" class="ml-auto" onclick={stopFetch}>{@render spinner()} Stop</Button>{/if}
+      </div>
 
       <Tabs.Content value="urls" class={tabBox}>
         <div class="flex min-h-0 flex-1 flex-col gap-2 sm:flex-row sm:items-end">
@@ -574,56 +623,58 @@
       </Tabs.Content>
 
       <Tabs.Content value="channels" class={tabBox}>
-        <div class="min-h-0 flex-1 overflow-auto *:data-[slot=table-container]:overflow-visible">
-          <!-- rows work like a YouTube playlist: drag the handle, the rest is in the ⋯ menu. Keyboard: Enter on the handle, arrows, Enter.
+        <Input type="search" class="shrink-0" bind:value={chFilter} placeholder="Filter channels" aria-label="Filter channels"
+          onkeydown={(e) => e.key === "Escape" && (chFilter = "")} />
+        <div class="min-h-0 flex-1 overflow-auto rounded-lg border *:data-[slot=table-container]:overflow-visible">
+          <!-- laid out like Feedly's sources table: tick, name, then facts. Drag the handle on the left, the rest is in the ⋯ menu. Keyboard: Enter on the handle, arrows, Enter.
                tbody and tr are plain tags because dragging can't be attached to a component -->
           <Table.Root class="block">
             <Table.Header class="sticky top-0 z-10 block bg-card">
               <Table.Row class="{chRow} h-9 hover:bg-transparent">
                 <Table.Head class={chHead}>
-                  <!-- switches every channel on or off; a dash when only some are on -->
-                  <Checkbox title="Select all" aria-label="Select all" disabled={!channels.length} bind:checked={() => channels.length > 0 && channelsOn === channels.length, toggleAllChannels} bind:indeterminate={() => channelsOn > 0 && channelsOn < channels.length, () => {}} />
+                  {#if chShownOn}
+                    <Button variant="ghost" size="icon-sm" class="{muted} hover:text-destructive" title="Remove selected" aria-label="Remove selected" disabled={running} onclick={removeSelected}><Trash /></Button>
+                  {/if}
                 </Table.Head>
-                <Table.Head class="{chHead} col-span-2">{channelsOn ? `${channelsOn} selected` : `Select all ${channels.length}`}</Table.Head>
-                <Table.Head class="{chHead} text-right" title="Upload date of the newest video found">Latest</Table.Head>
-                <Table.Head class="{chHead} hidden text-right sm:block" title="Transcripts saved">Saved</Table.Head>
-                <Table.Head class="{chHead} hidden text-right sm:block" title="Summaries the AI marked relevant">Relevant</Table.Head>
+                <Table.Head class={chHead}></Table.Head>
                 <Table.Head class={chHead}>
-                  <DropdownMenu.Root>
-                    <DropdownMenu.Trigger>
-                      {#snippet child({ props })}
-                        <Button {...props} variant="ghost" size="icon-sm" class={muted} aria-label="More for the whole list" disabled={!channels.length}><Ellipsis /></Button>
-                      {/snippet}
-                    </DropdownMenu.Trigger>
-                    <DropdownMenu.Content align="end" class="w-auto">
-                      <DropdownMenu.Item variant="destructive" onSelect={removeAllChannels}>Remove all</DropdownMenu.Item>
-                    </DropdownMenu.Content>
-                  </DropdownMenu.Root>
+                  <!-- switches every channel shown on or off; a dash when only some are on -->
+                  <Checkbox title="Select all" aria-label="Select all" disabled={!chShown.length} bind:checked={() => chShown.length > 0 && chShownOn === chShown.length, toggleAllChannels} bind:indeterminate={() => chShownOn > 0 && chShownOn < chShown.length, () => {}} />
                 </Table.Head>
+                <Table.Head class="{chHead} pl-1">
+                  {chShownOn === chShown.length ? "" : `${chShownOn} of `}{chShown.length} channels
+                </Table.Head>
+                <Table.Head class="{chHead} text-right" title="Upload date of the newest video found">Latest</Table.Head>
+                <Table.Head class="{chHead} hidden text-right sm:block" title="Summaries the AI marked relevant">Relevant</Table.Head>
+                <Table.Head class={chHead}></Table.Head>
               </Table.Row>
             </Table.Header>
             <tbody
               class="block"
               aria-label="My channels"
-              use:dragHandleZone={{ items: channels, flipDurationMs: 150, dropTargetStyle: {}, zoneTabIndex: -1 }}
+              use:dragHandleZone={{ items: chShown, dragDisabled: !!chFind, flipDurationMs: 150, dropTargetStyle: {}, zoneTabIndex: -1 }}
               onconsider={(e) => ((dragging = true), (channels = e.detail.items))}
               onfinalize={(e) => ((dragging = false), (channels = e.detail.items), saveMove(e.detail.info.id))}
             >
-            {#each channels as c, i (c.id)}
+            {#each chShown as c (c.id)}
               <tr class="{chRow} group h-9 border-b bg-card text-sm last:border-0 hover:bg-muted" aria-label={c.name || c.url} animate:flip={{ duration: 150 }}>
-                <Table.Cell class="p-0"><Checkbox aria-label="Fetch {c.name || c.url}" bind:checked={() => !!c.enabled, (on) => updateChannel(c.url, { enabled: on })} /></Table.Cell>
                 <Table.Cell class="p-0">
-                  <span use:dragHandle class="flex h-8 items-center tabular-nums {muted}" title="Drag to reorder. Top channels are fetched first" aria-label="Move {c.name || c.url}">
-                    <GripVertical class="size-4 opacity-60" /><span class="w-6 text-right">{i + 1}</span>
+                  <!-- hidden while filtering: a place among only some rows means nothing -->
+                  <span use:dragHandle class="flex h-9 items-center justify-center {muted} {chFind ? 'invisible' : ''}" title="Drag to reorder. Top channels are fetched first" aria-label="Move {c.name || c.url}">
+                    <GripVertical class="size-4 opacity-60" />
                   </span>
                 </Table.Cell>
-                <Table.Cell class="truncate p-0 pl-1 {c.enabled ? '' : 'opacity-50'}">
-                  {#if c.status === "failed"}<span class="text-destructive" title="Last fetch failed">✗</span>{/if}
-                  <a class="hover:underline" href={c.url} target="_blank">{c.name || c.url.split("/")[3]}</a>
+                <!-- place in the full list, also while filtering. -ml-1.5: midway between the handle's dots and the tick -->
+                <Table.Cell class="-ml-1.5 p-0 text-center tabular-nums {muted}">{channels.findIndex((x) => x.id === c.id) + 1}</Table.Cell>
+                <Table.Cell class="p-0"><Checkbox aria-label="Fetch {c.name || c.url}" bind:checked={() => !!c.enabled, (on) => updateChannel(c.url, { enabled: on })} /></Table.Cell>
+                <Table.Cell class="flex items-center gap-2 p-0 pl-1">
+                  <a class="min-w-0 truncate hover:underline {c.enabled ? '' : 'opacity-50'}" href={c.url} target="_blank">{c.name || c.url.split("/")[3]}</a>
+                  <!-- nothing if it works -->
+                  {#if c.status === "failed"}<span class="shrink-0 text-xs text-destructive">✗ {c.note || "Couldn't open it"}</span>
+                  {:else if !c.status}<span class="flex shrink-0 items-center gap-1 text-xs {muted}">{#if checking}{@render spinner()} Checking…{:else}Not checked yet{/if}</span>{/if}
                 </Table.Cell>
-                <Table.Cell class={chNum}>{shortDate(c.latest)}</Table.Cell>
-                <Table.Cell class="{chNum} hidden sm:block">{c.saved || ""}</Table.Cell>
-                <Table.Cell class="{chNum} hidden sm:block">{c.summarised ? `${c.relevant} of ${c.summarised}` : ""}</Table.Cell>
+                <Table.Cell class={chNum}>{shortDate(c.latest) || "–"}</Table.Cell>
+                <Table.Cell class="{chNum} hidden sm:block">{c.summarised ? `${c.relevant} of ${c.summarised}` : "–"}</Table.Cell>
                 <Table.Cell class="p-0">
                 <DropdownMenu.Root>
                   <DropdownMenu.Trigger>
@@ -632,8 +683,8 @@
                     {/snippet}
                   </DropdownMenu.Trigger>
                   <DropdownMenu.Content align="end" class="w-auto">
-                    <DropdownMenu.Item disabled={i === 0} onSelect={() => moveToEnd(c, true)}>Move to top</DropdownMenu.Item>
-                    <DropdownMenu.Item disabled={i === channels.length - 1} onSelect={() => moveToEnd(c, false)}>Move to bottom</DropdownMenu.Item>
+                    <DropdownMenu.Item disabled={c.id === channels[0]?.id} onSelect={() => moveToEnd(c, true)}>Move to top</DropdownMenu.Item>
+                    <DropdownMenu.Item disabled={c.id === channels.at(-1)?.id} onSelect={() => moveToEnd(c, false)}>Move to bottom</DropdownMenu.Item>
                     <DropdownMenu.Item variant="destructive" onSelect={() => removeChannel(c)}>Remove</DropdownMenu.Item>
                   </DropdownMenu.Content>
                 </DropdownMenu.Root>
@@ -642,16 +693,22 @@
             {/each}
             </tbody>
           </Table.Root>
+          {#if chFind && !chShown.length}<p class="p-3 text-sm {muted}">No matches</p>{/if}
         </div>
         <div class="flex flex-wrap items-start gap-2">
           <Textarea class="max-h-20 min-h-8 flex-1 resize-none py-1" rows="1" bind:value={chText} placeholder="Add channel links / @handles" />
           <Button variant="outline" onclick={addChannels} disabled={!chText.trim()}>Add</Button>
-          <Button class={runBtn} onclick={() => startFetch(true)} disabled={running}
-            >{#if job === "channels"}{@render spinner()} Fetching…{:else}Fetch my channels{/if}</Button
-          >
         </div>
         {#if chResult}<p class={muted}>{chResult}</p>{/if}
-        {@render runOptions(opts.channels, (v) => Object.assign(opts.channels, v))}
+        {#snippet fetchChannels()}
+          <div class="flex w-full flex-col items-center gap-x-3 gap-y-1 sm:w-auto sm:flex-row">
+            {#if lastFetch}<span class="text-xs {muted}">{lastFetch.name === "run_failed" ? "Last fetch had a problem" : "Last fetched"} {whenText(lastFetch.time)}</span>{/if}
+            <Button class={runBtn} onclick={() => startFetch(true)} disabled={running}
+              >{#if job === "channels"}{@render spinner()} Fetching…{:else}Fetch my channels{/if}</Button
+            >
+          </div>
+        {/snippet}
+        {@render runOptions(opts.channels, (v) => Object.assign(opts.channels, v), fetchChannels)}
       </Tabs.Content>
 
       <!-- a list of settings: label left, control right; the rows share the height. Scrolls if there are many times -->
@@ -702,53 +759,41 @@
           {@render runOptions(schedule, updateSchedule)}
         {/if}
       </Tabs.Content>
+
+      <Tabs.Content value="log" class={tabBox}>
+        {#if log.length}
+          <div class="flex min-h-7 shrink-0 items-center gap-1 {muted}">
+            {#if running}{@render spinner()} Working… {elapsed}{/if}
+            <Button variant="ghost" size="icon-sm" class="ml-auto" title="Copy log" onclick={() => copy(log.map(logLine).join("\n"), "log")}
+              >{#if copied === "log"}<Check />{:else}<Copy />{/if}</Button
+            >
+            {#if !running}<Button variant="ghost" size="sm" onclick={clearLog}>Clear</Button>{/if}
+          </div>
+          <pre class="{box} min-h-0 flex-1" bind:this={logBox}>{#each log as l (l.id)}<div class={logColors[l.level]}>{logLine(l)}</div>{/each}</pre>
+        {:else}
+          <p class={muted}>Nothing logged yet</p>
+        {/if}
+      </Tabs.Content>
     </Tabs.Root>
   </section>
 
-  {#if running || log.length}
-    <section class="space-y-3">
-      <div class={heading}>
-        {@render fold("log", "Log")}
-        {#if running}
-          <Button variant="destructive" size="sm" onclick={stopFetch}>{@render spinner()} Stop</Button>
-        {:else}
-          <Button variant="ghost" size="sm" class={muted} onclick={clearLog}>Clear</Button>
-        {/if}
-      </div>
-      {#if sections.log !== false}
-      {#if running}
-        <p class="flex items-center gap-2 text-sm {muted}">{@render spinner()} Working… {elapsed}</p>
-      {/if}
-      {#if log.length}
-        <div class="relative">
-          <Button variant="ghost" size="icon-sm" class="absolute right-2 top-2 {muted}" title="Copy log" onclick={() => copy(log.map(logLine).join("\n"), "log")}
-            >{#if copied === "log"}<Check />{:else}<Copy />{/if}</Button
-          >
-          <pre class="{box} h-96 pr-10" bind:this={logBox}>{#each log as l (l.id)}<div class={logColors[l.level]}>{logLine(l)}</div>{/each}</pre>
-        </div>
-      {/if}
-      {/if}
-    </section>
-  {/if}
-
-  <section class="space-y-3">
-    <div class={heading}>{@render fold("videos", "Videos")}</div>
-    {#if sections.videos !== false}
+  <section class={card} aria-label="Videos">
     <!-- find videos -->
     <div class="flex gap-2">
-      <Input class="flex-1" placeholder="Search videos" bind:value={q} oninput={() => ((shown = 1), loadVideos())} />
-      <NativeSelect aria-label="List order" bind:value={sortBy} onchange={() => (shown = 1)}>
+      <Input class="flex-1" placeholder="Search videos" bind:value={q} oninput={() => ((wantedPage = 1), loadVideos())} />
+      <NativeSelect aria-label="List order" bind:value={sortBy} onchange={() => (wantedPage = 1)}>
         <option value="newest">Newest</option>
         <option value="day">By day fetched</option>
         <option value="channel">By day and channel</option>
       </NativeSelect>
     </div>
     <!-- act on the ticked videos; with none ticked, the copy buttons take everything listed -->
-    <div class="flex min-h-8 flex-wrap items-center gap-x-4 gap-y-2">
+    <div class="flex min-h-8 scroll-mt-4 flex-wrap items-center gap-x-4 gap-y-2" bind:this={listTop}>
       <label class="{check} {muted}">
-        <Checkbox bind:checked={() => videos.length > 0 && videos.every((v) => selected.includes(v.id)), toggleAll} />
-        {selected.length ? `${selected.length} selected` : `Select all ${videos.length}`}
+        <Checkbox bind:checked={() => visible.length > 0 && visible.every((v) => selected.includes(v.id)), toggleAll} />
+        {selected.length ? `${selected.length} selected${offPage ? `, ${offPage} not on this page` : ""}` : `Select all ${visible.length} on this page`}
       </label>
+      {#if offPage}<Button variant="ghost" size="sm" onclick={() => (selected = [])}>Clear</Button>{/if}
       {#if selected.length}
         <Button variant="destructive" class="ml-auto sm:order-last sm:ml-0" onclick={() => deleteVideos(selected)}>Delete</Button>
       {/if}
@@ -807,11 +852,21 @@
         <li class="py-6 text-center text-sm {muted}">No videos found</li>
       {/each}
     </ul>
-    {#if visible.length < sorted.length}
-      <Button variant="ghost" class="w-full {muted}" onclick={() => shown++}
-        >Show more ({sorted.length - visible.length} hidden)</Button
-      >
-    {/if}
+    {#if total > pageSizes[unit][0]}
+      <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 text-sm {muted}">
+        {#key unit}
+          <NativeSelect aria-label="{unit} per page" bind:value={() => perPage[unit], (n) => { perPage[unit] = n; wantedPage = 1 }}>
+            {#each pageSizes[unit] as n (n)}<option value={n}>{n} {unit} per page</option>{/each}
+          </NativeSelect>
+        {/key}
+        <Pagination.Root class="mx-0 w-auto" count={total} perPage={perPage[unit]} bind:page={() => page, goToPage}>
+          <Pagination.Content>
+            <Pagination.Item><Pagination.Previous class="h-10 min-w-10" /></Pagination.Item>
+            <Pagination.Item class="px-2 tabular-nums">{grouped ? "Days " : ""}{from + 1}–{to} of {total}</Pagination.Item>
+            <Pagination.Item><Pagination.Next class="h-10 min-w-10" /></Pagination.Item>
+          </Pagination.Content>
+        </Pagination.Root>
+      </div>
     {/if}
   </section>
 

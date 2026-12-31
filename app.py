@@ -46,7 +46,7 @@ async def same_site_only(request: Request, call_next):
 
 db.init()
 # One job at a time, so we never hit YouTube in parallel. counts feed the "Finished" line.
-job = {"running": False, "stop": False, "log": [], "id": 0, "started": 0, "counts": {}}
+job = {"running": False, "stop": False, "log": [], "id": 0, "started": 0, "counts": {}, "limited": False, "checking": False}
 start_lock = threading.Lock()  # so a click and the daily run can't both start a job
 
 
@@ -82,6 +82,8 @@ def finish(channel_run=False):
         db.set_event("run_ok")
         db.clear_event("run_failed")
     job["running"] = False
+    if not job["stop"] and not job["limited"]:
+        check_new()  # channels added while this job ran
 
 
 def channel_label(url):
@@ -116,6 +118,7 @@ def fetch_one(ydl, vid, prefix, min_date=""):
         try:
             v = core.fetch_video(ydl, vid, min_date)
         except core.RateLimited:
+            job["limited"] = True
             if pause is None:
                 log("YouTube blocked us repeatedly. Stopped. Try again in an hour.", "error")
                 return False
@@ -186,9 +189,11 @@ def fetch_all(urls, max_new, newest):
                 found = core.list_video_ids(ydl, url, newest, meta, min_date, since)
             except Exception as e:
                 log(f"Couldn't check {channel_label(url)} ({e})", "error")
-                db.update_channel(url, status="failed")  # ignored if not a saved channel
+                job["limited"] |= isinstance(e, core.RateLimited)
+                if reason := why_failed(e):
+                    db.update_channel(url, status="failed", note=reason)  # ignored if not a saved channel
                 continue
-            db.update_channel(url, name=meta.get("name") or url, status="ok")
+            db.update_channel(url, name=meta.get("name") or url, status="ok", note="")
             new = [i for i in found if i not in known]
             if len(found) == 1 and not new:  # a single video link we already have
                 v = db.get(found[0])
@@ -216,6 +221,58 @@ def fetch_all(urls, max_new, newest):
             if newest and complete:
                 db.update_channel(url, checked_at=started)
     return fetched
+
+
+def why_failed(e):
+    """Why a channel can't be opened, in a few words, or "" if the channel isn't to blame (rate limit, no network)."""
+    text = str(e)
+    if "HTTP Error 404" in text or "does not exist" in text:
+        return "Not found on YouTube"
+    if isinstance(e, core.RateLimited) or "caused by" in text or "HTTP Error" in text:
+        return ""
+    if "does not have a" in text:
+        return "No videos tab"
+    return "Removed by YouTube" if "terminated" in text else "Couldn't open it"
+
+
+def check_channels():
+    """Check that channels not checked yet still open: one listing request each, no videos fetched. Sets status, note
+    and name. One that YouTube or the network didn't answer for stays unchecked, for the next add or job."""
+    tried = set()
+    try:
+        with core.new_ydl() as ydl:
+            # read the list again each time, so channels added meanwhile are checked too
+            while url := next((c["url"] for c in db.channels() if not c["status"] and c["url"] not in tried), None):
+                tried.add(url)
+                if wait(DELAY):
+                    break
+                meta = {}
+                try:
+                    core.list_video_ids(ydl, url, 1, meta)
+                except core.RateLimited:
+                    log("YouTube is limiting us. Stopped checking, the rest are checked later", "warn")
+                    break
+                except Exception as e:
+                    reason = why_failed(e)
+                    if reason:
+                        db.update_channel(url, status="failed", note=reason)
+                    log(f"{reason or 'No answer, will check later'}: {channel_label(url)} ({e})", "error" if reason else "warn")
+                    continue
+                db.update_channel(url, status="ok", note="", **({"name": meta["name"]} if meta.get("name") else {}))
+                log(f"Works: {channel_label(url)}", "ok")
+    except Exception as e:
+        log(f"The check stopped: {e}", "error")
+    finally:
+        job["running"] = False  # not finish(): there are no videos to count and no error log to send
+
+
+def check_new():
+    """Check channels not checked yet, in the background. If a job is running, it does this when it ends."""
+    if any(not c["status"] for c in db.channels()):
+        try:
+            start("Check new channels", check_channels)
+        except HTTPException:
+            pass
 
 
 def run_summaries(ids, push=True):
@@ -311,7 +368,8 @@ def start(title, target, *args):
     with start_lock:
         if job["running"]:
             raise HTTPException(409, "A job is already running")
-        job.update(running=True, stop=False, log=[], id=db.next_job_id(), started=time.time(), counts={})
+        job.update(running=True, stop=False, log=[], id=db.next_job_id(), started=time.time(), counts={},
+                   limited=False, checking=target is check_channels)
     log(title, "job")
     threading.Thread(target=target, args=args, daemon=True).start()
     return {"ok": True}
@@ -479,6 +537,7 @@ class ChannelsRequest(BaseModel):
 def add_channels(req: ChannelsRequest):
     urls, rejected = core.parse_channels(req.text)
     added = sum(db.add_channel(u) for u in urls)
+    check_new()
     return {"added": added, "existing": len(urls) - added, "rejected": rejected}
 
 
@@ -529,7 +588,8 @@ def stop():
 def status():
     """The current job, any problem to show, plus which keys are set (yes/no only, never the keys), so the UI can grey out the rest."""
     return job | {"has": {"ai": analysis.ready(), "github": bool(keys.get("GITHUB_TOKEN") and keys.get("SUMMARIES_REPO"))},
-                  "problem": problem()}
+                  "problem": problem(),
+                  "last_fetch": db.event("run_failed") or db.event("run_ok")}  # a good run clears run_failed
 
 
 @app.get("/api/settings")

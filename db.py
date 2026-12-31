@@ -42,6 +42,9 @@ def init():
     # checked_at: when a channel run last got everything new from it (unix time). Added later.
     if "checked_at" not in {c["name"] for c in _run("PRAGMA table_info(channels)")}:
         _run("ALTER TABLE channels ADD COLUMN checked_at REAL")
+    # status: "" = not checked yet, ok, failed. note: why it failed, in a few words. Added later.
+    if "note" not in {c["name"] for c in _run("PRAGMA table_info(channels)")}:
+        _run("ALTER TABLE channels ADD COLUMN note TEXT DEFAULT ''")
     # Schedule settings: always exactly one row. days: "0123456", Monday = 0. times: "08:00,18:00", 24h, in timezone.
     # last_run: unix time of the last scheduled run, or of the last change to when it runs.
     _run("""CREATE TABLE IF NOT EXISTS schedule (
@@ -202,8 +205,8 @@ def add_channel(url):
 
 
 def update_channel(url, **fields):
-    """Set any of name, enabled, status, checked_at. A URL that isn't a listed channel is ignored."""
-    fields = {k: v for k, v in fields.items() if k in ("name", "enabled", "status", "checked_at")}
+    """Set any of name, enabled, status, note, checked_at. A URL that isn't a listed channel is ignored."""
+    fields = {k: v for k, v in fields.items() if k in ("name", "enabled", "status", "note", "checked_at")}
     if fields:
         sets = ",".join(f"{k} = ?" for k in fields)
         _run(f"UPDATE channels SET {sets} WHERE url = ?", (*fields.values(), url))
