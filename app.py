@@ -468,7 +468,7 @@ def update_schedule(req: ScheduleUpdate):
 
 @app.get("/api/channels")
 def list_channels():
-    return db.channels()
+    return db.channel_stats()
 
 
 class ChannelsRequest(BaseModel):
@@ -485,7 +485,7 @@ def add_channels(req: ChannelsRequest):
 class ChannelUpdate(BaseModel):
     url: str
     enabled: bool | None = None
-    move: int = 0  # -1 up, +1 down in the list
+    move: int = 0  # places to move in the list: -1 = up one, 3 = down three
 
 
 @app.patch("/api/channels")

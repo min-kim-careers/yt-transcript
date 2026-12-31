@@ -87,23 +87,25 @@ def _raise_if_rate_limited(e):
 
 CHANNEL_RE = re.compile(r"youtube\.com/((?:@|channel/|c/|user/)[^\s/?#,;|\"'<>]+)")
 HANDLE_RE = re.compile(r"(?<![\w/.])@[^\s/?#,;|\"'<>@]+")  # a bare "@handle" typed on its own
+BARE_RE = re.compile(r"(?<![\w/.@-])(?=(?:www\.|m\.)?youtube\.com/)")  # where a link pasted without https:// starts
 TAB_RE = re.compile(r"/(streams)/?(?:[?#]|$)")  # a pasted Live tab link stays a Live tab
 
 
 def parse_channels(text):
     """Pasted text -> (channel URLs as .../videos, or .../streams if pasted so, rejected links).
-    Checks the format only, no request."""
-    ok, bad = [], []
-    for url in parse_urls(text):
+    Keeps the pasted order, links and @handles mixed. Checks the format only, no request."""
+    ok, bad = {}, []  # ok: lower case -> URL, as @Name and @name are the same channel
+    for item in re.finditer(f"{URL_RE.pattern}|{HANDLE_RE.pattern}", BARE_RE.sub("https://", text)):
+        item = item.group().rstrip(".)]")
+        url = f"https://www.youtube.com/{item}" if item.startswith("@") else item
         m = CHANNEL_RE.search(url)
         if m:
             tab = TAB_RE.search(url)
-            ok.append(f"https://www.youtube.com/{m.group(1)}/{tab.group(1) if tab else 'videos'}")
-        else:
+            url = f"https://www.youtube.com/{m.group(1)}/{tab.group(1) if tab else 'videos'}"
+            ok.setdefault(url.lower(), url)
+        elif url not in bad:
             bad.append(url)
-    for handle in HANDLE_RE.findall(URL_RE.sub(" ", text)):
-        ok.append(f"https://www.youtube.com/{handle}/videos")
-    return list(dict.fromkeys(ok)), bad
+    return list(ok.values()), bad
 
 
 def list_video_ids(ydl, url, newest=0, meta=None, min_date="", since=""):

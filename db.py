@@ -183,9 +183,19 @@ def channels():
     return _run("SELECT * FROM channels ORDER BY position")
 
 
+def channel_stats():
+    """channels() plus what is saved from each: latest (newest upload date), saved (transcripts),
+    summarised and relevant (summaries, and how many the AI judged useful). Videos are matched by channel name."""
+    return _run("""SELECT c.*, MAX(v.upload_date) AS latest, COUNT(CASE WHEN v.status = 'ok' THEN 1 END) AS saved,
+                          COUNT(s.video_id) AS summarised, COALESCE(SUM(s.relevant), 0) AS relevant
+                   FROM channels c LEFT JOIN videos v ON v.channel = c.name AND c.name != ''
+                                   LEFT JOIN summaries s ON s.video_id = v.id
+                   GROUP BY c.url ORDER BY c.position""")
+
+
 def add_channel(url):
     """Returns True if added, False if already listed."""
-    if _run("SELECT 1 FROM channels WHERE url = ?", (url,)):
+    if _run("SELECT 1 FROM channels WHERE url = ? COLLATE NOCASE", (url,)):
         return False
     _run("INSERT INTO channels (url, position) VALUES (?, (SELECT COALESCE(MAX(position), -1) + 1 FROM channels))", (url,))
     return True
@@ -200,12 +210,12 @@ def update_channel(url, **fields):
 
 
 def move_channel(url, step):
-    """Move a channel up (step -1) or down (+1) one place in the list."""
+    """Move a channel up (step < 0) or down (> 0) that many places; the ones between shift along."""
     urls = [c["url"] for c in channels()]
     i = urls.index(url) if url in urls else -1
     j = i + step
     if i >= 0 and 0 <= j < len(urls):
-        urls[i], urls[j] = urls[j], urls[i]
+        urls.insert(j, urls.pop(i))
         _renumber(urls)
 
 

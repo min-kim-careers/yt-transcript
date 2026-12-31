@@ -1,4 +1,8 @@
 <script>
+  import { flip } from "svelte/animate"
+  import { dragHandle, dragHandleZone } from "svelte-dnd-action"
+  import * as DropdownMenu from "$lib/ui/dropdown-menu"
+  import * as Table from "$lib/ui/table"
   import * as Tabs from "$lib/ui/tabs"
   import { Button } from "$lib/ui/button"
   import { Checkbox } from "$lib/ui/checkbox"
@@ -6,11 +10,10 @@
   import { NativeSelect } from "$lib/ui/native-select"
   import { Switch } from "$lib/ui/switch"
   import { Textarea } from "$lib/ui/textarea"
-  import ArrowDown from "@lucide/svelte/icons/arrow-down"
-  import ArrowUp from "@lucide/svelte/icons/arrow-up"
   import Check from "@lucide/svelte/icons/check"
   import Copy from "@lucide/svelte/icons/copy"
-  import Trash from "@lucide/svelte/icons/trash-2"
+  import Ellipsis from "@lucide/svelte/icons/ellipsis"
+  import GripVertical from "@lucide/svelte/icons/grip-vertical"
   import X from "@lucide/svelte/icons/x"
 
   // --- UI settings remembered in this browser ---
@@ -148,6 +151,7 @@
     now = Date.now()
     started = s.started * 1000
     if (!s.running) job = ""
+    if (running && !s.running && !dragging) loadChannels() // a run just ended: new counts
     running = s.running
     has = s.has
     problem = s.problem
@@ -192,7 +196,9 @@
     fetch(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
 
   async function loadChannels() {
-    channels = await getJson("/api/channels")
+    await saving
+    channels = (await getJson("/api/channels")).map((c) => ({ ...c, id: c.url })) // the drag library needs an id
+    order = channels.map((c) => c.url)
   }
 
   async function openSettings() {
@@ -268,9 +274,38 @@
     loadChannels()
   }
 
+  async function toggleAllChannels(on) {
+    for (const c of channels.filter((c) => !!c.enabled !== on)) await sendJson("/api/channels", "PATCH", { url: c.url, enabled: on })
+    loadChannels()
+  }
+
+  let dragging = false // a refresh would drop the row being dragged
+  let order = [] // channel links in the order the server has them
+  let saving = Promise.resolve() // moves are sent one at a time, so they can't arrive out of order
+
+  // after a drag or menu move: tell the server how many places this channel moved
+  function saveMove(url) {
+    const now = channels.map((c) => c.url)
+    const move = now.indexOf(url) - order.indexOf(url)
+    order = now
+    if (move) saving = saving.then(() => sendJson("/api/channels", "PATCH", { url, move })).catch(() => {})
+  }
+
+  function moveToEnd(c, top) {
+    const rest = channels.filter((x) => x.url !== c.url)
+    channels = top ? [c, ...rest] : [...rest, c]
+    saveMove(c.url)
+  }
+
   async function removeChannel(c) {
     if (!confirm(`Remove ${c.name || c.url}?`)) return
     await fetch(`/api/channels?url=${encodeURIComponent(c.url)}`, { method: "DELETE" })
+    loadChannels()
+  }
+
+  async function removeAllChannels() {
+    if (!confirm(`Remove all ${channels.length} channels from this list? Saved videos and summaries stay.`)) return
+    for (const c of channels) await fetch(`/api/channels?url=${encodeURIComponent(c.url)}`, { method: "DELETE" })
     loadChannels()
   }
 
@@ -323,6 +358,12 @@
     if (lastLogId && logBox) logBox.scrollTop = logBox.scrollHeight
   })
 
+  // "2026-12-29" -> "29 Dec", with the year if it isn't this year
+  const shortDate = (d) =>
+    d ? new Date(d).toLocaleDateString("en-AU", { day: "numeric", month: "short", year: d.startsWith(new Date().getFullYear()) ? undefined : "numeric", timeZone: "UTC" }) : ""
+
+  const channelsOn = $derived(channels.filter((c) => c.enabled).length)
+
   const elapsed = $derived.by(() => {
     const sec = Math.max(0, Math.round((now - started) / 1000))
     return sec < 60 ? `${sec}s` : `${Math.floor(sec / 60)}m ${sec % 60}s`
@@ -338,6 +379,7 @@
     if (open && ids.includes(open.id)) open = null
     selected = selected.filter((id) => !ids.includes(id))
     loadVideos()
+    loadChannels()
   }
 
   // reusable Tailwind class strings
@@ -349,6 +391,10 @@
   const box = "whitespace-pre-wrap rounded-lg bg-muted p-3 text-sm overflow-auto"
   const card = "flex flex-col gap-3 rounded-xl border bg-card p-3 sm:p-4" // boxes in Settings
   const tabBox = card + " h-110 flex-none md:h-84" // every tab is the same height, so the page doesn't jump
+  // My channels table. Phone: tick, handle, name, latest, menu. Wider: also saved and relevant
+  const chRow = "grid items-center gap-x-2 px-2 grid-cols-[1rem_2.5rem_minmax(0,1fr)_5.5rem_1.75rem] sm:grid-cols-[1rem_2.5rem_minmax(0,1fr)_5.5rem_4rem_5.5rem_1.75rem]"
+  const chHead = `h-auto p-0 font-normal ${muted}`
+  const chNum = `p-0 text-right tabular-nums ${muted}`
   const setRow = "flex flex-auto shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 py-2" // one setting in Schedule
   const runBtn = "w-full sm:w-auto" // full width on a phone
   const heading = "flex min-h-8 items-center justify-between border-b pb-1"
@@ -528,23 +574,74 @@
       </Tabs.Content>
 
       <Tabs.Content value="channels" class={tabBox}>
-        <div class="min-h-0 flex-1 overflow-auto">
-          <div class="md:columns-2 md:gap-x-10">
-            {#each channels as c (c.url)}
-              <div class="flex h-8 break-inside-avoid items-center gap-2 {c.enabled ? '' : 'opacity-50'}">
-                <span class="flex" title="Top channels are fetched and summarised first">
-                  <Button variant="ghost" size="icon-xs" class={muted} aria-label="Move up" onclick={() => updateChannel(c.url, { move: -1 })}><ArrowUp /></Button>
-                  <Button variant="ghost" size="icon-xs" class={muted} aria-label="Move down" onclick={() => updateChannel(c.url, { move: 1 })}><ArrowDown /></Button>
-                </span>
-                <span class="min-w-0 flex-1 truncate">
+        <div class="min-h-0 flex-1 overflow-auto *:data-[slot=table-container]:overflow-visible">
+          <!-- rows work like a YouTube playlist: drag the handle, the rest is in the ⋯ menu. Keyboard: Enter on the handle, arrows, Enter.
+               tbody and tr are plain tags because dragging can't be attached to a component -->
+          <Table.Root class="block">
+            <Table.Header class="sticky top-0 z-10 block bg-card">
+              <Table.Row class="{chRow} h-9 hover:bg-transparent">
+                <Table.Head class={chHead}>
+                  <!-- switches every channel on or off; a dash when only some are on -->
+                  <Checkbox title="Select all" aria-label="Select all" disabled={!channels.length} bind:checked={() => channels.length > 0 && channelsOn === channels.length, toggleAllChannels} bind:indeterminate={() => channelsOn > 0 && channelsOn < channels.length, () => {}} />
+                </Table.Head>
+                <Table.Head class="{chHead} col-span-2">{channelsOn ? `${channelsOn} selected` : `Select all ${channels.length}`}</Table.Head>
+                <Table.Head class="{chHead} text-right" title="Upload date of the newest video found">Latest</Table.Head>
+                <Table.Head class="{chHead} hidden text-right sm:block" title="Transcripts saved">Saved</Table.Head>
+                <Table.Head class="{chHead} hidden text-right sm:block" title="Summaries the AI marked relevant">Relevant</Table.Head>
+                <Table.Head class={chHead}>
+                  <DropdownMenu.Root>
+                    <DropdownMenu.Trigger>
+                      {#snippet child({ props })}
+                        <Button {...props} variant="ghost" size="icon-sm" class={muted} aria-label="More for the whole list" disabled={!channels.length}><Ellipsis /></Button>
+                      {/snippet}
+                    </DropdownMenu.Trigger>
+                    <DropdownMenu.Content align="end" class="w-auto">
+                      <DropdownMenu.Item variant="destructive" onSelect={removeAllChannels}>Remove all</DropdownMenu.Item>
+                    </DropdownMenu.Content>
+                  </DropdownMenu.Root>
+                </Table.Head>
+              </Table.Row>
+            </Table.Header>
+            <tbody
+              class="block"
+              aria-label="My channels"
+              use:dragHandleZone={{ items: channels, flipDurationMs: 150, dropTargetStyle: {}, zoneTabIndex: -1 }}
+              onconsider={(e) => ((dragging = true), (channels = e.detail.items))}
+              onfinalize={(e) => ((dragging = false), (channels = e.detail.items), saveMove(e.detail.info.id))}
+            >
+            {#each channels as c, i (c.id)}
+              <tr class="{chRow} group h-9 border-b bg-card text-sm last:border-0 hover:bg-muted" aria-label={c.name || c.url} animate:flip={{ duration: 150 }}>
+                <Table.Cell class="p-0"><Checkbox aria-label="Fetch {c.name || c.url}" bind:checked={() => !!c.enabled, (on) => updateChannel(c.url, { enabled: on })} /></Table.Cell>
+                <Table.Cell class="p-0">
+                  <span use:dragHandle class="flex h-8 items-center tabular-nums {muted}" title="Drag to reorder. Top channels are fetched first" aria-label="Move {c.name || c.url}">
+                    <GripVertical class="size-4 opacity-60" /><span class="w-6 text-right">{i + 1}</span>
+                  </span>
+                </Table.Cell>
+                <Table.Cell class="truncate p-0 pl-1 {c.enabled ? '' : 'opacity-50'}">
                   {#if c.status === "failed"}<span class="text-destructive" title="Last fetch failed">✗</span>{/if}
                   <a class="hover:underline" href={c.url} target="_blank">{c.name || c.url.split("/")[3]}</a>
-                </span>
-                <Switch title="Include in channel runs" aria-label="Include in channel runs" bind:checked={() => !!c.enabled, (on) => updateChannel(c.url, { enabled: on })} />
-                <Button variant="ghost" size="icon-sm" class="{muted} hover:text-destructive" title="Remove" onclick={() => removeChannel(c)}><Trash /></Button>
-              </div>
+                </Table.Cell>
+                <Table.Cell class={chNum}>{shortDate(c.latest)}</Table.Cell>
+                <Table.Cell class="{chNum} hidden sm:block">{c.saved || ""}</Table.Cell>
+                <Table.Cell class="{chNum} hidden sm:block">{c.summarised ? `${c.relevant} of ${c.summarised}` : ""}</Table.Cell>
+                <Table.Cell class="p-0">
+                <DropdownMenu.Root>
+                  <DropdownMenu.Trigger>
+                    {#snippet child({ props })}
+                      <Button {...props} variant="ghost" size="icon-sm" class="{muted} pointer-fine:opacity-0 pointer-fine:group-hover:opacity-100 pointer-fine:focus-visible:opacity-100 pointer-fine:aria-expanded:opacity-100" aria-label="More"><Ellipsis /></Button>
+                    {/snippet}
+                  </DropdownMenu.Trigger>
+                  <DropdownMenu.Content align="end" class="w-auto">
+                    <DropdownMenu.Item disabled={i === 0} onSelect={() => moveToEnd(c, true)}>Move to top</DropdownMenu.Item>
+                    <DropdownMenu.Item disabled={i === channels.length - 1} onSelect={() => moveToEnd(c, false)}>Move to bottom</DropdownMenu.Item>
+                    <DropdownMenu.Item variant="destructive" onSelect={() => removeChannel(c)}>Remove</DropdownMenu.Item>
+                  </DropdownMenu.Content>
+                </DropdownMenu.Root>
+                </Table.Cell>
+              </tr>
             {/each}
-          </div>
+            </tbody>
+          </Table.Root>
         </div>
         <div class="flex flex-wrap items-start gap-2">
           <Textarea class="max-h-20 min-h-8 flex-1 resize-none py-1" rows="1" bind:value={chText} placeholder="Add channel links / @handles" />
