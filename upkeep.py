@@ -42,6 +42,7 @@ def put_file(path, text, message, **where):
 
 def backup_here():
     """Full copy of the database in backups/, one per day, the newest KEEP kept."""
+    db.trim_logs()
     FOLDER.mkdir(exist_ok=True)
     path = FOLDER / time.strftime("transcripts-%Y-%m-%d.db")
     part = path.with_suffix(".part")  # finished first, so a crash can't leave half a backup
@@ -117,6 +118,7 @@ def update(log):
 def main(command="", path=""):
     db.init()
     if command == "update":
+        db.source.set("app start")
         def log(msg, level):
             print(msg)
             db.add_log(0, time.time(), level, msg)

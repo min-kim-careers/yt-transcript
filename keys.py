@@ -2,6 +2,7 @@
 import json
 import os
 
+import db
 from db import DB_PATH
 
 PATH = DB_PATH.with_name("secrets.json")  # kept out of git and out of the database
@@ -9,6 +10,16 @@ PATH = DB_PATH.with_name("secrets.json")  # kept out of git and out of the datab
 
 def _saved():
     return json.loads(PATH.read_text()) if PATH.exists() else {}
+
+
+def _secrets():
+    try:
+        return [v for k, v in _saved().items() if k.endswith(("KEY", "TOKEN", "PASSWORD"))]
+    except (OSError, ValueError):
+        return []
+
+
+db.private = _secrets  # so the log never has one
 
 
 def is_saved(name):

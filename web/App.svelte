@@ -192,7 +192,7 @@
     ALLOWED_ATTR: [], ALLOW_DATA_ATTR: false, ALLOW_ARIA_ATTR: false,
   })
 
-  const getJson = async (url) => (await fetch(url)).json()
+  const getJson = async (url) => (await fetch(url, { headers: { "X-From": "page" } })).json()
 
   async function loadVideos() {
     videos = await getJson(`/api/videos?q=${encodeURIComponent(q)}`)
@@ -231,7 +231,7 @@
 
   async function clearLog() {
     if (!confirm("Clear the whole log?")) return
-    await fetch("/api/log", { method: "DELETE" })
+    await fetch("/api/log", { method: "DELETE", headers: { "X-From": "page" } })
     poll()
   }
 
@@ -239,7 +239,7 @@
     if (!ready("ai")) return
     const res = await fetch("/api/summarize", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "X-From": "Summarise", "Content-Type": "application/json" },
       body: JSON.stringify({ ids: selected, push: opts.videos.push, email: opts.videos.email }),
     })
     if (!res.ok) return fail(await res.json().catch(() => ({})))
@@ -248,14 +248,14 @@
   }
 
   async function stopFetch() {
-    await fetch("/api/stop", { method: "POST" })
+    await fetch("/api/stop", { method: "POST", headers: { "X-From": "Stop" } })
   }
 
   // fetch the pasted URLs, or (channels=true) the enabled channels
   async function startFetch(channels = false) {
     const res = await fetch(channels ? "/api/fetch-channels" : "/api/fetch", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "X-From": channels ? "Fetch channels" : "Fetch pasted links", "Content-Type": "application/json" },
       body: JSON.stringify({ text: urlText, ...(channels ? opts.channels : opts.urls) }),
     })
     if (!res.ok) return fail(await res.json().catch(() => ({})))
@@ -263,8 +263,9 @@
     poll()
   }
 
-  const sendJson = (url, method, body) =>
-    fetch(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+  // from: the button, for the server's log, which also tells the page apart from other programs
+  const sendJson = (url, method, body, from = "page") =>
+    fetch(url, { method, headers: { "X-From": from, "Content-Type": "application/json" }, body: JSON.stringify(body) })
 
   async function loadChannels() {
     await saving
@@ -298,7 +299,7 @@
   async function changeKey(service, body) {
     if (!body && !confirm("Remove this key from the app?")) return
     busy = service
-    const res = await sendJson(`/api/settings/${service}`, body ? "PUT" : "DELETE", body)
+    const res = await sendJson(`/api/settings/${service}`, body ? "PUT" : "DELETE", body, "Settings")
     const r = await res.json().catch(() => ({}))
     busy = ""
     if (res.ok) {
@@ -342,7 +343,7 @@
   }
 
   async function addChannels() {
-    const r = await (await sendJson("/api/channels", "POST", { text: chText })).json()
+    const r = await (await sendJson("/api/channels", "POST", { text: chText }, "Add channels")).json()
     const result = `Added ${r.added} · already listed ${r.existing}`
     if (r.rejected.length) toast.warning(result, { description: `Not a channel: ${r.rejected.join(", ")}` })
     else toast.success(result)
@@ -382,7 +383,7 @@
 
   async function removeChannel(c) {
     if (!confirm(`Remove ${c.name || c.url}?`)) return
-    await fetch(`/api/channels?url=${encodeURIComponent(c.url)}`, { method: "DELETE" })
+    await fetch(`/api/channels?url=${encodeURIComponent(c.url)}`, { method: "DELETE", headers: { "X-From": "page" } })
     loadChannels()
   }
 
@@ -390,7 +391,7 @@
     const picked = chShown.filter((c) => c.enabled)
     const what = picked.length > 5 ? `${picked.length} channels` : picked.map((c) => c.name || c.url.split("/")[3]).join(", ")
     if (!confirm(`Remove ${what}? Saved videos and summaries stay.`)) return
-    for (const c of picked) await fetch(`/api/channels?url=${encodeURIComponent(c.url)}`, { method: "DELETE" })
+    for (const c of picked) await fetch(`/api/channels?url=${encodeURIComponent(c.url)}`, { method: "DELETE", headers: { "X-From": "page" } })
     loadChannels()
   }
 
@@ -499,7 +500,7 @@
 
   async function deleteVideos(ids) {
     if (!confirm(`Delete ${ids.length} video(s)? They will be fetched again next run.`)) return
-    await fetch(`/api/videos?ids=${ids.join(",")}`, { method: "DELETE" })
+    await fetch(`/api/videos?ids=${ids.join(",")}`, { method: "DELETE", headers: { "X-From": "page" } })
     if (open && ids.includes(open.id)) open = null
     selected = selected.filter((id) => !ids.includes(id))
     loadVideos()

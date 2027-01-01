@@ -2,6 +2,7 @@
 API server: runs the fetch and summary jobs. The UI (web/) is served by Vite and calls /api here.
 """
 import base64
+import contextvars
 import json
 import os
 import re
@@ -47,17 +48,32 @@ async def same_site_only(request: Request, call_next):
     return await call_next(request)
 
 
+@app.middleware("http")
+async def who_asked(request: Request, call_next):
+    """Note what sent this request, for the log: the page names its button in X-From. Errors nothing else caught are logged here."""
+    button, program = (re.sub(r"[^\w ./()-]", "", request.headers.get(h, ""))[:60] for h in ("x-from", "user-agent"))
+    db.source.set(f"page: {button}" if button else f"another program ({program or 'unnamed'})")
+    try:
+        return await call_next(request)
+    except Exception as e:
+        db.add_log(0, time.time(), "crash", f"{request.method} {request.url.path} broke: {type(e).__name__}", e)
+        raise
+
+
 db.init()
 # One job at a time, so we never hit YouTube in parallel. counts feed the "Finished" line.
 job = {"running": False, "stop": False, "log": [], "id": 0, "started": 0, "counts": {}, "limited": False, "checking": False}
 start_lock = threading.Lock()  # so a click and the daily run can't both start a job
 
 
-def log(msg, level="info"):
-    """level: job (divider), info, ok (green), warn (amber), error (red). Saved to the logs table too."""
+def log(msg, level="info", error=None):
+    """level: job (divider), info, ok (green), warn (amber), error (red). Saved to the logs table too.
+    Only there: lines with a level in db.HIDDEN, and error, an unexpected one in full."""
+    if level in db.HIDDEN:
+        return db.add_log(job["id"], time.time(), level, msg, error)
     line = {"time": time.time(), "msg": msg, "level": level}
     job["log"].append(line)
-    db.add_log(job["id"], line["time"], level, msg)
+    db.add_log(job["id"], line["time"], level, msg, error)
     if level == "error":
         job["counts"]["errors"] = job["counts"].get("errors", 0) + 1
 
@@ -132,7 +148,7 @@ def fetch_one(ydl, vid, prefix, min_date=""):
         except core.NotReady as e:
             log(f"Not ready yet ({e}), will retry next run: {vid} {prefix}", "warn")
         except Exception as e:
-            log(f"Couldn't get video {vid}, will retry next run ({e}) {prefix}", "error")
+            log(f"Couldn't get video {vid}, will retry next run ({e}) {prefix}", "error", e)
         else:
             db.save(v)  # saved right away, so an interrupted job keeps what it got
             count("new")
@@ -163,7 +179,7 @@ def run_job(urls, max_new, summarize=False, push=True, email=False, newest=0):
                 log(f"Summarising {len(ids)} video(s)")
                 send_summaries(summarize_all(ids), push, email)
     except Exception as e:
-        log(f"The run stopped: {e}", "error")
+        log(f"The run stopped: {e}", "error", e)
     finally:
         finish(channel_run=bool(newest))
 
@@ -191,7 +207,7 @@ def fetch_all(urls, max_new, newest):
             try:
                 found = core.list_video_ids(ydl, url, newest, meta, min_date, since)
             except Exception as e:
-                log(f"Couldn't check {channel_label(url)} ({e})", "error")
+                log(f"Couldn't check {channel_label(url)} ({e})", "error", e)
                 job["limited"] |= isinstance(e, core.RateLimited)
                 if reason := why_failed(e):
                     db.update_channel(url, status="failed", note=reason)  # ignored if not a saved channel
@@ -259,12 +275,12 @@ def check_channels():
                     reason = why_failed(e)
                     if reason:
                         db.update_channel(url, status="failed", note=reason)
-                    log(f"{reason or 'No answer, will check later'}: {channel_label(url)} ({e})", "error" if reason else "warn")
+                    log(f"{reason or 'No answer, will check later'}: {channel_label(url)} ({e})", "error" if reason else "warn", e)
                     continue
                 db.update_channel(url, status="ok", note="", **({"name": meta["name"]} if meta.get("name") else {}))
                 log(f"Works: {channel_label(url)}", "ok")
     except Exception as e:
-        log(f"The check stopped: {e}", "error")
+        log(f"The check stopped: {e}", "error", e)
     finally:
         job["running"] = False  # not finish(): there are no videos to count and no error log to send
 
@@ -282,7 +298,7 @@ def run_summaries(ids, push=True, email=False):
     try:
         send_summaries(summarize_all(ids), push, email)
     except Exception as e:
-        log(f"The job stopped: {e}", "error")
+        log(f"The job stopped: {e}", "error", e)
     finally:
         finish()
 
@@ -315,7 +331,7 @@ def summarize_all(ids):
             log(f"Stopped summarising: {'the AI service is busy, try later' if isinstance(e, analysis.Busy) else 'no network'} ({getattr(e, 'reason', e)})", "error")
             return done
         except Exception as e:
-            log(f"Couldn't summarise {v['title']} ({e})", "error")
+            log(f"Couldn't summarise {v['title']} ({e})", "error", e)
             continue
         db.save_summary(vid, summary, model, analysis.version(prompt))  # saved right away
         log(f"Summarised: {v['title']}", "ok")
@@ -353,7 +369,7 @@ def send_summaries(ids, push=True, email=False):
         path = upload(".txt", text, f"{len(ids)} summaries")
         log(f"Sent {len(ids)} summaries to GitHub ({path})", "ok")
     except Exception as e:  # summaries are already saved locally; only the upload failed
-        log(f"Couldn't send summaries to GitHub: {http_reason(e)}", "error")
+        log(f"Couldn't send summaries to GitHub: {http_reason(e)}", "error", e)
 
 
 def gmail(address, password, subject="", text=""):
@@ -395,7 +411,7 @@ def email_summaries(text, n):
         gmail(address, password, f"{n} new video {'summary' if n == 1 else 'summaries'}", text)
         log(f"Emailed {n} {'summary' if n == 1 else 'summaries'}", "ok")
     except Exception as e:
-        log(f"Couldn't email the summaries: {gmail_reason(e)}", "warn")
+        log(f"Couldn't email the summaries: {gmail_reason(e)}", "warn", db.error_text(e, said=False))
 
 
 def report_errors():
@@ -407,7 +423,7 @@ def report_errors():
         path = upload("_errors.txt", text, "job errors")
         log(f"Sent this error log to GitHub ({path})", "warn")
     except Exception as e:
-        log(f"Couldn't send the error log to GitHub: {http_reason(e)}", "error")
+        log(f"Couldn't send the error log to GitHub: {http_reason(e)}", "error", e)
 
 
 def start(title, target, *args):
@@ -418,7 +434,7 @@ def start(title, target, *args):
         job.update(running=True, stop=False, log=[], id=db.next_job_id(), started=time.time(), counts={},
                    limited=False, checking=target is check_channels)
     log(title, "job")
-    threading.Thread(target=target, args=args, daemon=True).start()
+    threading.Thread(target=contextvars.copy_context().run, args=(target, *args), daemon=True).start()  # with a copy, as a new thread forgets db.source
     return {"ok": True}
 
 
@@ -500,7 +516,7 @@ def look_after():
             db.clear_event("backup_failed")
         except Exception as e:
             db.set_event("backup_failed", f"The backup failed on {day_text(time.time())}: {http_reason(e)}")
-            log(f"Couldn't back up: {http_reason(e)}", "warn")
+            log(f"Couldn't back up: {http_reason(e)}", "warn", e)
     # RESTARTS is set in compose.dev.yml: Docker starts the app again after it quits, which loads the new yt-dlp
     if os.environ.get("RESTARTS") and older_than("update", 7):
         with start_lock:  # no job can start while files are being replaced
@@ -512,6 +528,7 @@ def look_after():
 def run_schedule():
     """Start a channel run at each scheduled time. If the app was off or busy then, run once as soon as it can.
     Also looks after backups and updates, in the same thread so an update can't cut off a run that is starting."""
+    db.source.set("schedule")
     while True:
         try:
             s = db.schedule()
@@ -523,12 +540,12 @@ def run_schedule():
                                "Scheduled run" + (f" (late, was due {due[-1]:%a %H:%M})" if late else ""))
         except Exception as e:
             why = getattr(e, "detail", e)
-            log(f"Scheduled run skipped ({why})", "warn")
+            log(f"Scheduled run skipped ({why})", "warn", e)
             db.set_event("run_failed", f"The scheduled run on {day_text(time.time())} didn't start: {why}")
         try:
             look_after()
         except Exception as e:
-            log(f"Backup or update check failed ({e})", "warn")
+            log(f"Backup or update check failed ({e})", "warn", e)
         time.sleep(20)
 
 
@@ -630,6 +647,7 @@ def stop():
     """Stop the running job after the current video (saved videos/summaries are kept)."""
     if job["running"] and not job["stop"]:
         job["stop"] = True
+        log("Stop", "asked")
         log("Stopping after the current video…", "warn")
     return {"ok": True}
 
@@ -678,7 +696,7 @@ def save_ai(req: AiSettings):
     works, busy = 0, ""
     for model in models:  # a very short summary with each: checks the key, model name and account credit in one go
         try:
-            analysis.ask("Title: Test\n\nTranscript:\nTea is best hot.", model, analysis.PROMPT, req.service, key)
+            analysis.ask("Title: Test\n\nTranscript:\nTea is best hot.", model, analysis.PROMPT, req.service, key, log, "key test")
             works += 1
         except analysis.Busy as e:  # fine if another model works
             busy = f"Not saved. Try again later. {e}"

@@ -146,8 +146,21 @@ def ready():
     return bool(keys.get(key_name(service())))
 
 
-def ask(text, model, prompt, service, key):
-    """Whole transcript in one request -> (summary dict, model name)."""
+def ask(text, model, prompt, service, key, log=lambda *line: None, what="summary"):
+    """Whole transcript in one request -> (summary dict, model name). log gets one line about how it went, never what was sent."""
+    used, began, how, error = {}, time.time(), "worked", None
+    try:
+        return _ask(text, model, prompt, service, key, used)
+    except Exception as e:
+        how, error = "failed", e
+        raise
+    finally:
+        tokens = f"{used['total_tokens']:,} tokens" if used.get("total_tokens") else "tokens unknown"
+        log(f"{SERVICES[service]['name']}, {model}: {what}, 1 item(s), {tokens}, {time.time() - began:.0f} s, {how}", "ai", error)
+
+
+def _ask(text, model, prompt, service, key, used):
+    """used: filled with the tokens, as the service counts them."""
     s = SERVICES[service]
     wanted, names = schema(prompt)
     answer = {"name": "notes", "schema": wanted}
@@ -169,6 +182,7 @@ def ask(text, model, prompt, service, key):
         if e.code in (429, 502, 503, 529):  # keep the reason, e.g. quota used up vs overloaded
             raise Busy(f"{model} {e.code}: {reason[:200]}") from e
         raise RuntimeError(f"{model} {e.code}: {reason}") from e
+    used.update(reply.get("usage") or {})
     if not reply.get("choices"):  # OpenRouter can report an error inside a normal reply
         raise RuntimeError(f"{model}: {str(reply.get('error') or 'no answer')[:300]}")
     choice = reply["choices"][0]
@@ -192,7 +206,7 @@ def summarize(text, progress=print, prompt=PROMPT):
         for model in split(models(chosen)):
             try:
                 progress(f"Summarising with {model}…")
-                return ask(text, model, prompt, chosen, keys.get(key_name(chosen)))
+                return ask(text, model, prompt, chosen, keys.get(key_name(chosen)), progress)
             except Busy as e:
                 progress(f"Busy: {e}", "warn")
     raise Busy("all models busy")
