@@ -4,7 +4,7 @@ I follow more YouTube channels than I have time to watch. This app checks them o
 
 It runs unattended on a Debian mini PC.
 
-![Main page in dark mode: saved channels, and the log of a scheduled run that switched to a backup model after a 429 error](screenshot.png)
+![Channels tab in dark mode: a table of saved channels with the date of each one's latest video and how many of its summaries were relevant](screenshot.png)
 
 *Screenshots use demo data.*
 
@@ -18,6 +18,8 @@ schedule > new videos from saved channels (yt-dlp) > transcript > SQLite
          > relevant summaries > one text file per run in a GitHub repo
 ```
 
+New channels are checked when you add them, and the list can be filtered and reordered.
+
 Each summary has fixed fields. You can rewrite the prompt in Settings, and its field list becomes the JSON schema the model has to follow.
 
 ![A summary with the fields main point, key points, facts and figures, what to do and coming up](screenshot-summary.png)
@@ -25,7 +27,7 @@ Each summary has fixed fields. You can rewrite the prompt in Settings, and its f
 <table>
   <tr>
     <td width="70%"><img src="screenshot-videos.png" alt="Video list grouped by the day each video was fetched"></td>
-    <td width="30%"><img src="screenshot-phone.png" alt="The same app on a phone"></td>
+    <td width="30%"><img src="screenshot-phone.png" alt="The Channels tab on a phone"></td>
   </tr>
 </table>
 
@@ -34,6 +36,8 @@ Each summary has fixed fields. You can rewrite the prompt in Settings, and its f
 **YouTube blocks clients that ask too much.** Only one job runs at a time, with 2 seconds between videos. A video that has been stored is skipped by later channel runs. On a 429 the app waits 1, 3, then 10 minutes, and stops if it is still blocked.
 
 **AI models run out of quota.** Each model in the list is tried in order. If all are busy, the list is retried after 10 and 30 seconds, then the job stops. Finished summaries are already saved, and the next channel run picks up recent videos that were missed.
+
+![Log tab: a scheduled run that switched to a backup model after a 429 error](screenshot-log.png)
 
 **Changing the prompt makes old summaries out of date.** Every summary stores the version of the prompt that made it. When you summarise videos again, the ones that are still current are skipped.
 
@@ -47,7 +51,7 @@ I first ran the summaries on a local 8B model. It was too slow, couldn't run 24/
 
 ## How it was built
 
-I designed it, reviewed every change and run it. Most of the code was written with Claude. [`CLAUDE.md`](CLAUDE.md) has the rules I gave it.
+I designed it and run it. Most of the code was written with Claude. [`CLAUDE.md`](CLAUDE.md) has the rules I gave it.
 
 ## Limits
 
