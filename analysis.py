@@ -29,9 +29,11 @@ SERVICES = {
                    "extra": {"max_tokens": 16000, "provider": {"require_parameters": True, "data_collection": "deny"}}},
 }
 BUSY_WAITS = (10, 30)  # seconds to wait before retrying the whole list when every model is busy (HTTP 429/503)
+FREE = "_text"        # no field can have this name: field_lines strips the "_"
 PROMPT_VERSION = 11   # bump after changing PROMPT: summaries made with the old one count as stale
 
-# The default prompt. Users can replace it in Settings. The "Fields:" lines also define the JSON the model must return.
+# The default prompt. Users can replace it in Settings. The "Fields:" lines also define the JSON the model must return;
+# a prompt without them gets a free-form answer, saved as {FREE: text}.
 PROMPT = """You summarise a video for someone who has no time to watch it, so they can stay up to date and decide whether to watch it in full.
 
 The video's date, channel and title come before the transcript.
@@ -60,21 +62,53 @@ class Busy(Exception):
 
 
 def field_lines(prompt):
-    """{name: what to extract} from the "- name: ..." lines after the "Fields:" line. "Key points" -> "key_points"."""
+    """[(name, what to extract)] from the "- name: ..." lines after the "Fields:" line, in any language. "Key points" -> "key_points".
+    []: a free-form prompt, so the answer is kept as the AI writes it. A list line without a name comes back as (None, line)."""
     after = re.split(r"(?mi)^fields:\s*$", prompt, maxsplit=1)[1:]
-    lines = re.findall(r"(?m)^[-*]\s*([A-Za-z][A-Za-z0-9_ ]{0,39}):(.*)", after[0] if after else "")
-    return {"_".join(name.lower().split()): ask for name, ask in lines}
+    found = []
+    for line in re.findall(r"(?m)^(?:[-*•]|\d+[.)])[ \t]*(\S.*)", after[0] if after else ""):
+        named = re.match(r"([^:：]{1,60})[:：](.*)", line)
+        name = "_".join(named[1].strip(" *_`").lower().split()) if named else ""
+        found.append((name, named[2]) if name else (None, line))
+    return found if any(name for name, _ in found) else []
+
+
+def prompt_problem(prompt):
+    """Why this prompt would lose something, in plain English, or ""."""
+    fields = field_lines(prompt)
+    names = [name for name, _ in fields if name]
+    if unnamed := [line for name, line in fields if not name]:
+        return f'This line under "Fields:" needs a name and a colon: "{unnamed[0][:60]}"'
+    if twice := [n for n in names if names.count(n) > 1]:
+        return f'Two fields are called "{twice[0]}"'
+    if len(names) > 15:
+        return f"Use up to 15 fields, not {len(names)}"
+    if names and not set(names) - {"relevant", "relevance_reason"}:
+        return 'Add at least one more line under "Fields:"'
+    return ""
 
 
 def schema(prompt):
-    """The JSON the model must answer with: the prompt's fields, each a list. "up to 5" in a line sets its limit."""
-    props = {}
-    for name, ask in field_lines(prompt).items():
-        limit = re.search(r"up to (\d{1,2})\b", ask, re.IGNORECASE)
-        props[name] = {"type": "array", "items": {"type": "string", "maxLength": 350}, "maxItems": int(limit[1]) if limit else 7}
-    # these two decide which summaries go to GitHub
-    props |= {"relevant": {"type": "boolean"}, "relevance_reason": {"type": "string", "maxLength": 150}}
-    return {"type": "object", "properties": props, "required": list(props)}
+    """(the JSON the model must answer with, {its key: field name}): the prompt's fields, each a list. "up to 5" in a line sets its limit.
+    Not every service takes every letter in a key, so other names are sent as field_1, field_2..."""
+    props, names = {}, {}
+    fields = {name: ask for name, ask in field_lines(prompt) if name}
+    for n, (name, ask) in enumerate(fields.items(), 1):
+        plain = re.fullmatch(r"[a-z][a-z0-9_]{0,59}", name)
+        key = name if plain else f"field_{n}"
+        names[key] = name
+        if name == "relevant":  # decides which summaries are sent; without it, all are
+            props[key] = {"type": "boolean"}
+        elif name == "relevance_reason" and "relevant" in fields:
+            props[key] = {"type": "string", "maxLength": 150}
+        else:
+            limit = re.search(r"up to (\d{1,2})\b", ask, re.IGNORECASE)
+            # no "up to": 7, or more if the line has a higher number, e.g. in another language
+            most = int(limit[1]) if limit else max([7, *(int(d) for d in re.findall(r"(?<![\d.,])\d{1,2}(?![\d.,%])", ask) if int(d) <= 30)])
+            props[key] = {"type": "array", "items": {"type": "string", "maxLength": 350}, "maxItems": most}
+            if not plain:
+                props[key]["description"] = name.replace("_", " ")
+    return {"type": "object", "properties": props, "required": list(props)}, names
 
 
 def version(prompt):
@@ -113,16 +147,16 @@ def ready():
 
 
 def ask(text, model, prompt, service, key):
-    """Whole transcript in one request -> (parsed JSON answer, model name)."""
+    """Whole transcript in one request -> (summary dict, model name)."""
     s = SERVICES[service]
-    answer = {"name": "notes", "schema": schema(prompt)}
+    wanted, names = schema(prompt)
+    answer = {"name": "notes", "schema": wanted}
     if service != "gemini":
-        answer = {"name": "notes", "strict": True, "schema": strict(schema(prompt))}
+        answer = {"name": "notes", "strict": True, "schema": strict(wanted)}
     body = {
         "model": model,
         "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": text}],
-        "response_format": {"type": "json_schema", "json_schema": answer},
-    } | s["extra"]
+    } | ({"response_format": {"type": "json_schema", "json_schema": answer}} if names else {}) | s["extra"]
     req = urllib.request.Request(s["url"], data=json.dumps(body).encode(), headers={
         "Content-Type": "application/json", "Authorization": f"Bearer {key}", "User-Agent": "yt_transcript"})
     try:
@@ -142,7 +176,9 @@ def ask(text, model, prompt, service, key):
         raise RuntimeError("answer cut off at the length limit (model probably looped)")
     if not choice["message"].get("content"):
         raise RuntimeError(f"{model} gave no answer")
-    return json.loads(choice["message"]["content"]), reply.get("model", model)
+    content = choice["message"]["content"]
+    summary = {names.get(k, k): v for k, v in json.loads(content).items()} if names else {FREE: content.strip()}
+    return summary, reply.get("model", model)
 
 
 def summarize(text, progress=print, prompt=PROMPT):
@@ -162,26 +198,42 @@ def summarize(text, progress=print, prompt=PROMPT):
     raise Busy("all models busy")
 
 
-# old summaries: labels that differ from the field name
-LABELS = {"would_change_view": "Would change their view", "predictions": "Prediction + timeframe",
-          "speaker_actions": "Speaker's recommended action"}
+def made_by_old_app(s):
+    """A summary from before prompts could be changed. It had its own fields, some never shown."""
+    return {"tickers_markets", "unsourced_claims", "tags"} <= set(s)
 
 
-def to_text(v, s):
-    """Video row + summary dict -> the copy-paste template. Empty fields are left out;
-    an irrelevant video shows only its reason, even if the model filled in more."""
-    lines = [f"{v['channel']} | {v['upload_date']} | {v['title']}",
-             f"Relevant: {'no' if s.get('relevant') is False else 'yes'} – {s.get('relevance_reason') or 'unclear'}"]
-    if s.get("relevant") is False:
-        return "\n".join(lines)
-    hidden = {"relevant", "relevance_reason"}
-    if "tickers_markets" in s:  # an old summary: fields that were never shown
+OLD_LABELS = {"predictions": "Prediction + timeframe", "speaker_actions": "Speaker's recommended action"}
+
+
+def sections(s):
+    """Summary dict -> [(label, [items])], for to_text and the viewer. Empty fields are left out;
+    an irrelevant video has none, even if the model filled in more. A free-form one has none either: its text is in s[FREE]."""
+    if s.get("relevant") is False or FREE in s:
+        return []
+    old = made_by_old_app(s)
+    hidden = {"relevant", "relevance_reason"} if "relevant" in s else set()
+    if old:
         hidden |= {"tags", "tickers_markets", "unsourced_claims"}
+    labels = {"would_change_view": "Would change their view"} | (OLD_LABELS if old else {})
+    found = []
     for key, val in s.items():
         if key in hidden:
             continue
-        label = LABELS.get(key) or key.replace("_", " ").capitalize()  # "key_points" -> "Key points"
-        text = "; ".join(val) if isinstance(val, list) else (val or "")
-        if text:
-            lines.append(f"{label}: {text}")
-    return "\n".join(lines)
+        label = labels.get(key) or key.replace("_", " ").capitalize()  # "key_points" -> "Key points"
+        items = val if isinstance(val, list) else [val or ""]
+        if any(items):
+            found.append((label, items))
+    return found
+
+
+def to_text(v, s):
+    """Video row + summary dict -> the copy-paste template."""
+    lines = [f"{v['channel']} | {v['upload_date']} | {v['title']}"]
+    if "relevant" in s or made_by_old_app(s):
+        answer = "no" if s.get("relevant") is False else "yes"
+        asked = "relevance_reason" in s or made_by_old_app(s)
+        lines.append(f"Relevant: {answer}" + (f" – {s.get('relevance_reason') or 'unclear'}" if asked else ""))
+    if FREE in s:
+        lines.append(s[FREE])
+    return "\n".join(lines + [f"{label}: {'; '.join(items)}" for label, items in sections(s)])

@@ -6,12 +6,15 @@ import json
 import os
 import re
 import signal
+import smtplib
+import ssl
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, time as clock, timedelta
+from email.message import EmailMessage
 from typing import Annotated
 from zoneinfo import ZoneInfo, available_timezones
 
@@ -146,7 +149,7 @@ def days_ago(days):
     return time.time() - days * 86400
 
 
-def run_job(urls, max_new, summarize=False, push=True, newest=0):
+def run_job(urls, max_new, summarize=False, push=True, email=False, newest=0):
     """Fetch new videos from each URL, then (if asked) summarise them plus recent ones a past run missed."""
     try:
         # a longer gap since the last channel run means looking further back for missed summaries too
@@ -158,7 +161,7 @@ def run_job(urls, max_new, summarize=False, push=True, newest=0):
             ids = list(dict.fromkeys(db.unsummarised(time.strftime("%Y-%m-%d", time.localtime(since))) + fetched))
             if ids:
                 log(f"Summarising {len(ids)} video(s)")
-                push_summaries(summarize_all(ids), push)
+                send_summaries(summarize_all(ids), push, email)
     except Exception as e:
         log(f"The run stopped: {e}", "error")
     finally:
@@ -275,9 +278,9 @@ def check_new():
             pass
 
 
-def run_summaries(ids, push=True):
+def run_summaries(ids, push=True, email=False):
     try:
-        push_summaries(summarize_all(ids), push)
+        send_summaries(summarize_all(ids), push, email)
     except Exception as e:
         log(f"The job stopped: {e}", "error")
     finally:
@@ -328,27 +331,71 @@ def upload(suffix, text, message):
     return path
 
 
-def push_summaries(ids, push=True):
-    """Upload this run's relevant summaries to SUMMARIES_REPO as one new file. Skipped if not configured."""
+def send_summaries(ids, push=True, email=False):
+    """Send this run's relevant summaries: one email, and one new file in SUMMARIES_REPO. Each only if on and set up."""
     relevant = [i for i in ids if (s := db.get_summary(i)) and s["relevant"]]
     if len(relevant) < len(ids):
         log(f"Skipped {len(ids) - len(relevant)} irrelevant summaries (kept in the app)")
     ids = relevant
     if not ids:
         return
+    text = "\n\n".join(f"{analysis.to_text(v, db.get_summary(i)['summary'])}\n{v['url']}"
+                        for i in ids if (v := db.get(i)))
+    if email:
+        email_summaries(text, len(ids))
     if not push:
         log("Not sending to GitHub: turned off")
         return
     if not (keys.get("GITHUB_TOKEN") and keys.get("SUMMARIES_REPO")):
         log("Not sending to GitHub: GITHUB_TOKEN or SUMMARIES_REPO not set", "warn")
         return
-    text = "\n\n".join(f"{analysis.to_text(v, db.get_summary(i)['summary'])}\n{v['url']}"
-                        for i in ids if (v := db.get(i)))
     try:
         path = upload(".txt", text, f"{len(ids)} summaries")
         log(f"Sent {len(ids)} summaries to GitHub ({path})", "ok")
     except Exception as e:  # summaries are already saved locally; only the upload failed
         log(f"Couldn't send summaries to GitHub: {http_reason(e)}", "error")
+
+
+def gmail(address, password, subject="", text=""):
+    """Log in to Gmail and, if there is a text, email it from that address to itself. Nobody else can be sent to."""
+    # the context makes Python check that it's really Gmail; smtplib doesn't by default
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30, context=ssl.create_default_context()) as server:
+        server.login(address, password)
+        if text:
+            msg = EmailMessage()
+            msg["From"] = msg["To"] = address
+            msg["Subject"] = subject
+            msg.set_content(text)
+            server.send_message(msg)
+
+
+def gmail_reason(e):
+    """Plain-English reason for a failed email. Never Gmail's own message, as it may have the address in it."""
+    code, text = getattr(e, "smtp_code", 0), str(getattr(e, "smtp_error", ""))
+    if isinstance(e, smtplib.SMTPAuthenticationError) and code >= 500:
+        if "pplication-specific" in text:
+            return "that's your normal password. Make an app password and use that"
+        return "Gmail refused the address or app password. Enter them again in Settings"
+    if "5.4.5" in text:
+        return "Gmail's daily sending limit is reached. Try again tomorrow"
+    if isinstance(e, smtplib.SMTPException):
+        return f"Gmail is busy or refused it, try again later ({code or type(e).__name__})"
+    if isinstance(e, OSError):
+        return "can't reach Gmail"
+    return type(e).__name__
+
+
+def email_summaries(text, n):
+    """One try. A failure is only a warning: the summaries are saved in the app, so the run itself went fine."""
+    address, password = keys.get("GMAIL_ADDRESS"), keys.get("GMAIL_PASSWORD")
+    if not (address and password):
+        log("Not emailing: Gmail isn't set up. Add it in Settings", "warn")
+        return
+    try:
+        gmail(address, password, f"{n} new video {'summary' if n == 1 else 'summaries'}", text)
+        log(f"Emailed {n} {'summary' if n == 1 else 'summaries'}", "ok")
+    except Exception as e:
+        log(f"Couldn't email the summaries: {gmail_reason(e)}", "warn")
 
 
 def report_errors():
@@ -380,6 +427,7 @@ class FetchRequest(BaseModel):
     max_new: int = 0         # 0 = no limit
     summarize: bool = False  # summarise the new videos afterwards
     push: bool = True        # send the summaries to GitHub
+    email: bool = False      # email the summaries
 
 
 @app.post("/api/fetch")
@@ -390,7 +438,7 @@ def start_fetch(req: FetchRequest):
     other = [u for u in urls if not core.is_youtube(u)]
     if other:
         raise HTTPException(400, f"Only YouTube links work. Remove: {', '.join(other)}")
-    return start("Fetch pasted URLs", run_job, urls, req.max_new, req.summarize, req.push)
+    return start("Fetch pasted URLs", run_job, urls, req.max_new, req.summarize, req.push, req.email)
 
 
 @app.post("/api/fetch-channels")
@@ -403,7 +451,7 @@ def fetch_channels(req, title):
     urls = [c["url"] for c in db.channels() if c["enabled"]]
     if not urls:
         raise HTTPException(400, "No channels enabled")
-    return start(title, run_job, urls, req.max_new, req.summarize, req.push, NEWEST_PER_CHANNEL)
+    return start(title, run_job, urls, req.max_new, req.summarize, req.push, req.email, NEWEST_PER_CHANNEL)
 
 
 def due_times(s):
@@ -471,7 +519,7 @@ def run_schedule():
             if s["enabled"] and due and due[-1].timestamp() > (s["last_run"] or 0) and not job["running"]:
                 late = time.time() - due[-1].timestamp() > 600
                 db.update_schedule(last_run=time.time())  # first, so a crash can't make it run again and again
-                fetch_channels(FetchRequest(max_new=s["max_new"], summarize=s["summarize"], push=s["push"]),
+                fetch_channels(FetchRequest(max_new=s["max_new"], summarize=s["summarize"], push=s["push"], email=s["email"]),
                                "Scheduled run" + (f" (late, was due {due[-1]:%a %H:%M})" if late else ""))
         except Exception as e:
             why = getattr(e, "detail", e)
@@ -489,10 +537,10 @@ threading.Thread(target=run_schedule, daemon=True).start()
 
 @app.get("/api/schedule")
 def get_schedule():
-    """The schedule settings, plus when it next runs (in the chosen timezone; "" if no day or time is picked)."""
+    """The schedule settings, plus when it next runs (unix time; null if no day or time is picked)."""
     s = db.schedule()
     coming = [d for d in due_times(s) if d.timestamp() > time.time()]
-    return s | {"times": [t for t in s["times"].split(",") if t], "next": f"{coming[0]:%a %d %b, %H:%M}" if coming else ""}
+    return s | {"times": [t for t in s["times"].split(",") if t], "next_at": coming[0].timestamp() if coming else None}
 
 
 class ScheduleUpdate(BaseModel):
@@ -503,6 +551,7 @@ class ScheduleUpdate(BaseModel):
     max_new: int | None = Field(None, ge=0)  # 0 = no limit
     summarize: bool | None = None
     push: bool | None = None
+    email: bool | None = None
 
 
 @app.patch("/api/schedule")
@@ -564,6 +613,7 @@ def delete_channel(url: str):
 class SummarizeRequest(BaseModel):
     ids: list[str]
     push: bool = True  # send the summaries to GitHub
+    email: bool = False  # email the summaries
 
 
 @app.post("/api/summarize")
@@ -572,7 +622,7 @@ def start_summarize(req: SummarizeRequest):
         raise HTTPException(400, "No videos selected")
     if not analysis.ready():
         raise HTTPException(400, "No AI key. Add one in Settings")
-    return start(f"Summarise {len(req.ids)} video(s)", run_summaries, req.ids, req.push)
+    return start(f"Summarise {len(req.ids)} video(s)", run_summaries, req.ids, req.push, req.email)
 
 
 @app.post("/api/stop")
@@ -587,7 +637,8 @@ def stop():
 @app.get("/api/status")
 def status():
     """The current job, any problem to show, plus which keys are set (yes/no only, never the keys), so the UI can grey out the rest."""
-    return job | {"has": {"ai": analysis.ready(), "github": bool(keys.get("GITHUB_TOKEN") and keys.get("SUMMARIES_REPO"))},
+    return job | {"has": {"ai": analysis.ready(), "github": bool(keys.get("GITHUB_TOKEN") and keys.get("SUMMARIES_REPO")),
+                          "email": bool(keys.get("GMAIL_ADDRESS") and keys.get("GMAIL_PASSWORD"))},
                   "problem": problem(),
                   "last_fetch": db.event("run_failed") or db.event("run_ok")}  # a good run clears run_failed
 
@@ -601,7 +652,7 @@ def get_settings():
     services = [{"id": i, "name": s["name"], "get_key": s["get_key"], "models": analysis.models(i)}
                 | info(analysis.key_name(i)) for i, s in analysis.SERVICES.items()]
     return {"local_only": LOCAL_ONLY, "service": analysis.service(), "services": services, "github": info("GITHUB_TOKEN"),
-            "repo": keys.get("SUMMARIES_REPO")}
+            "repo": keys.get("SUMMARIES_REPO"), "email": info("GMAIL_PASSWORD") | {"end": ""}, "address": keys.get("GMAIL_ADDRESS")}
 
 
 def check_key_text(key):
@@ -675,10 +726,55 @@ def save_github(req: GithubKey):
             else "Saved, but this repo is public. Anyone can read your summaries, and backups won't be sent to it."}
 
 
+class GmailKey(BaseModel):
+    address: str = Field(max_length=200)
+    password: str = Field(max_length=100)
+
+
+gmail_tried = {}  # "login" or "send" -> when it was last tried by hand
+
+
+def try_gmail(what, gap, *args):
+    """gmail(), at most once per gap seconds, so pressing the button often can't get the account limited."""
+    with start_lock:
+        if (left := gmail_tried.get(what, 0) + gap - time.time()) > 0:
+            raise HTTPException(429, f"Wait {left:.0f} seconds, then try again")
+        gmail_tried[what] = time.time()
+    try:
+        gmail(*args)
+    except Exception as e:
+        why = gmail_reason(e)
+        raise HTTPException(400, f"{'Not saved' if what == 'login' else 'Not sent'}: {why}")
+
+
+@app.put("/api/settings/email")
+def save_email(req: GmailKey):
+    """Tested first by logging in, which sends nothing; not saved if that fails."""
+    address, password = req.address.strip(), "".join(req.password.split())  # Google shows it in groups of 4
+    if not re.fullmatch(r"[\w.+-]+@[\w-]+(\.[\w-]+)+", address, re.ASCII):
+        raise HTTPException(400, "That doesn't look like an email address")
+    if not re.fullmatch(r"[a-z]{16}", password):
+        raise HTTPException(400, "An app password has 16 letters, made by Google")
+    try_gmail("login", 15, address, password)
+    keys.save(GMAIL_ADDRESS=address, GMAIL_PASSWORD=password)
+    return {"msg": "Saved. The login works."}
+
+
+@app.post("/api/settings/email/test")
+def send_test_email():
+    address, password = keys.get("GMAIL_ADDRESS"), keys.get("GMAIL_PASSWORD")
+    if not (address and password):
+        raise HTTPException(400, "Gmail isn't set up")
+    try_gmail("send", 60, address, password, "Test from YT Transcripts", "Emails work. New video summaries will look like this, as plain text.")
+    return {"msg": "Sent. Check your inbox."}
+
+
 @app.delete("/api/settings/{service}")
 def remove_key(service: str):
     if service == "github":
         names = ["GITHUB_TOKEN", "SUMMARIES_REPO"]
+    elif service == "email":
+        names = ["GMAIL_PASSWORD", "GMAIL_ADDRESS"]
     elif service in analysis.SERVICES:
         names = [analysis.key_name(service)]
     else:
@@ -700,12 +796,8 @@ class PromptUpdate(BaseModel):
 @app.put("/api/prompt")
 def save_prompt(req: PromptUpdate):
     text = req.text.replace("\r\n", "\n").strip()
-    if text:
-        names = analysis.field_lines(text)
-        if not {"relevant", "relevance_reason"} <= set(names):
-            raise HTTPException(400, 'Not saved. Keep the "Fields:" line, and the "- relevant:" and "- relevance_reason:" lines under it')
-        if not 3 <= len(names) <= 15:
-            raise HTTPException(400, "Not saved. Add 1 to 13 fields of your own under relevance_reason")
+    if problem := analysis.prompt_problem(text):
+        raise HTTPException(400, f"Not saved. {problem}")
     db.save_prompt("" if text == analysis.PROMPT else text)
     return get_prompt()
 
@@ -744,19 +836,28 @@ def video(vid: str):
     if not v:
         raise HTTPException(404, "Not found")
     s = db.get_summary(vid)
-    return v | {"summary": analysis.to_text(v, s["summary"]) if s else ""}
+    if not s:
+        return v | {"summary": ""}
+    s = s["summary"]
+    # summary: the text Copy gives. The rest is the same in parts, for reading
+    return v | {"summary": analysis.to_text(v, s), "relevant": s.get("relevant") is not False,
+                "reason": s.get("relevance_reason") if "relevant" in s else "", "sections": analysis.sections(s),
+                "free": s.get(analysis.FREE, "")}  # a free-form answer, as Markdown
 
 
 @app.get("/api/export", response_class=PlainTextResponse)
-def export(q: str = "", ids: str = "", full: bool = False, summaries: bool = False):
-    """Matching (or chosen, ids=a,b,c) transcripts, or their summaries, as one copy-paste friendly text."""
+def export(q: str = "", ids: str = "", full: bool = False, summaries: bool = False, irrelevant: bool = True):
+    """Matching (or chosen, ids=a,b,c) transcripts, or their summaries, as one copy-paste friendly text.
+    irrelevant=false leaves out those the AI marked irrelevant."""
     wanted = set(ids.split(",")) if ids else None
     parts = []
     for v in db.with_text("" if wanted else q):
         if wanted and v["id"] not in wanted:
             continue
+        s = db.get_summary(v["id"])
+        if not irrelevant and s and s["relevant"] == 0:
+            continue
         if summaries:  # videos without a summary are left out
-            s = db.get_summary(v["id"])
             if s:
                 parts.append(analysis.to_text(v, s["summary"]))
             continue

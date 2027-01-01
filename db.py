@@ -56,6 +56,8 @@ def init():
         _run("ALTER TABLE schedule ADD COLUMN times TEXT")
         _run("ALTER TABLE schedule ADD COLUMN last_run REAL")
         _run("UPDATE schedule SET times = time, last_run = ?", (time.time(),))
+    if "email" not in {c["name"] for c in _run("PRAGMA table_info(schedule)")}:  # email the summaries. Added later
+        _run("ALTER TABLE schedule ADD COLUMN email INTEGER DEFAULT 0")
     # The user's own summary prompt: one row at most
     _run("CREATE TABLE IF NOT EXISTS prompt (id INTEGER PRIMARY KEY, text TEXT)")
     if not _run("SELECT 1 FROM schedule"):
@@ -155,8 +157,8 @@ def schedule():
 
 
 def update_schedule(**fields):
-    """Set any of enabled, days, times, timezone, max_new, summarize, push, last_run."""
-    for k in ("enabled", "days", "times", "timezone", "max_new", "summarize", "push", "last_run"):
+    """Set any of enabled, days, times, timezone, max_new, summarize, push, email, last_run."""
+    for k in ("enabled", "days", "times", "timezone", "max_new", "summarize", "push", "email", "last_run"):
         if k in fields:
             _run(f"UPDATE schedule SET {k} = ?", (fields[k],))
 

@@ -1,5 +1,9 @@
 <script>
   import { flip } from "svelte/animate"
+  import { Popover } from "bits-ui"
+  import { toast } from "svelte-sonner"
+  import { marked } from "marked"
+  import DOMPurify from "dompurify"
   import { dragHandle, dragHandleZone } from "svelte-dnd-action"
   import * as DropdownMenu from "$lib/ui/dropdown-menu"
   import * as Pagination from "$lib/ui/pagination"
@@ -9,14 +13,19 @@
   import { Checkbox } from "$lib/ui/checkbox"
   import { Input } from "$lib/ui/input"
   import { NativeSelect } from "$lib/ui/native-select"
+  import { Toaster } from "$lib/ui/sonner"
   import { Switch } from "$lib/ui/switch"
   import { Textarea } from "$lib/ui/textarea"
+  import CalendarClock from "@lucide/svelte/icons/calendar-clock"
   import Check from "@lucide/svelte/icons/check"
   import Copy from "@lucide/svelte/icons/copy"
   import Ellipsis from "@lucide/svelte/icons/ellipsis"
   import GripVertical from "@lucide/svelte/icons/grip-vertical"
   import Trash from "@lucide/svelte/icons/trash-2"
+  import ListVideo from "@lucide/svelte/icons/list-video"
+  import Plus from "@lucide/svelte/icons/plus"
   import SettingsIcon from "@lucide/svelte/icons/settings"
+  import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal"
   import X from "@lucide/svelte/icons/x"
 
   // --- UI settings remembered in this browser ---
@@ -25,10 +34,14 @@
     saved = JSON.parse(localStorage.getItem("ui")) || {}
   } catch {}
   // run options for each way of starting a run (the schedule keeps its own on the server). max_new 0 = no limit
-  const base = { max_new: saved.maxNew ?? 50, summarize: saved.autoSum ?? true, push: saved.push ?? true }
-  let opts = $state({ urls: { ...base, ...saved.opts?.urls }, channels: { ...base, ...saved.opts?.channels }, videos: { push: base.push, ...saved.opts?.videos } })
+  const base = { max_new: saved.maxNew ?? 50, summarize: saved.autoSum ?? true, push: saved.push ?? true, email: false }
+  let opts = $state({ urls: { ...base, ...saved.opts?.urls }, channels: { ...base, ...saved.opts?.channels }, videos: { push: base.push, email: false, ...saved.opts?.videos } })
   // list order: "newest", or grouped by "day" fetched, or by day then "channel"
   let sortBy = $state(["newest", "day", "channel"].includes(saved.sortBy) ? saved.sortBy : "channel")
+  // kinds of video left out of the list. old: too old when a channel run found it, so it has no transcript
+  let hide = $state({ old: false, irrelevant: false, ...saved.hide })
+  const isOld = (v) => v.status === "old", isIrrelevant = (v) => v.relevant === 0
+  const isHidden = (v) => (hide.old && isOld(v)) || (hide.irrelevant && isIrrelevant(v))
   const grouped = $derived(sortBy !== "newest")
   const byChannel = $derived(sortBy === "channel")
   // videos on a page, or fetch days on a page when grouped
@@ -36,17 +49,18 @@
   let perPage = $state(Object.fromEntries(Object.entries(pageSizes).map(([k, sizes]) => [k, sizes.includes(saved.perPage?.[k]) ? saved.perPage[k] : sizes[0]])))
   let expanded = $state(saved.expanded ?? {}) // video group key -> true when unfolded
   let dismissed = $state(saved.dismissed ?? "") // problem message closed by the user; a new one shows again
-  let tab = $state(saved.tab ?? "urls") // open tab at the top: "urls", "channels", "schedule" or "log"
+  let tab = $state(["videos", "channels", "log"].includes(saved.tab) ? saved.tab : saved.tab === "urls" ? "videos" : "channels") // open tab at the top. "urls": the old Add videos tab
   let seenLog = $state(saved.seenLog ?? 0) // newest log line when the Log tab was last open
   $effect(() => {
     try {
-      localStorage.setItem("ui", JSON.stringify({ opts, sortBy, perPage, expanded, tab, seenLog, dismissed }))
+      localStorage.setItem("ui", JSON.stringify({ opts, sortBy, hide, perPage, expanded, tab, seenLog, dismissed }))
     } catch {}
   })
 
   // --- state ---
-  let urlText = $state("") // URLs pasted for a manual fetch
-  let has = $state({ ai: true, github: true }) // which keys the server has; features without one are greyed out
+  let urlText = $state("") // URLs pasted for a manual fetch, kept when the popup closes
+  let showAdd = $state(false) // the Add videos popup
+  let has = $state({ ai: true, github: true, email: true }) // which keys the server has; turning on a feature without one says what it needs
   let lastFetch = $state(null) // the last channel run: {name: "run_ok" or "run_failed", time}, null if never
   let problem = $state("") // something went wrong while nobody was looking, e.g. the last run failed
   let running = $state(false) // is a job running on the server
@@ -63,23 +77,23 @@
   let viewMode = $state("filtered") // viewer: summary, filtered or full text
   let selected = $state([]) // ids ticked for copying together
   let wantedPage = $state(1) // page of the video list last asked for
-  let listTop = $state() // the row above the video list, scrolled to when the page changes
-  let channels = $state([]) // saved channels for "Fetch my channels"
+  let videoList = $state() // the video <ul>, back to its top when the page changes
+  let channels = $state([]) // saved channels for "Fetch channels"
   let settings = $state(null) // which keys are set (never the keys), loaded when the Settings popup opens
   let showSettings = $state(false)
-  let editing = $state("") // what is being changed in Settings: "ai", "github" or "prompt"
+  let editing = $state("") // what is being changed in Settings: "ai", "github", "email" or "prompt"
   let prompt = $state(null) // summary prompt: { text, own }
   let promptText = $state("") // the prompt being edited
   let aiService = $state("gemini"), aiKey = $state(""), aiModels = $state("") // AI service being set up in Settings
   const chosen = $derived(settings?.services.find((s) => s.id === aiService))
   let githubKey = $state(""), githubRepo = $state("") // typed in Settings, cleared once saved
-  let keyMsg = $state({}) // result of the last save or remove: { service, ok, text }
-  let newTime = $state("") // time being added to the schedule
+  let mailAddress = $state(""), mailPassword = $state("")
   let schedule = $state(null) // schedule settings, kept on the server
   const timezones = [...new Set(["Australia/Melbourne", "Asia/Seoul", ...Intl.supportedValuesOf("timeZone")])]
   let chText = $state("") // channel links to add
-  let chFilter = $state("") // text typed in the My channels filter
-  let chResult = $state("") // result of the last Add
+  let chFilter = $state("") // text typed in the Channels filter
+
+  const listed = $derived(videos.filter((v) => !isHidden(v)))
 
   // fetched_at is UTC "2026-11-16 08:15:59" -> local date "2026-11-16"
   const fetchDay = (v) => new Date(v.fetched_at.replace(" ", "T") + "Z").toLocaleDateString("sv")
@@ -87,7 +101,7 @@
   // newest fetched_at per day|channel group, so groups show in fetch order
   const groupLatest = $derived.by(() => {
     const latest = {}
-    for (const v of videos) {
+    for (const v of listed) {
       const k = fetchDay(v) + "|" + v.channel
       if (!(latest[k] > v.fetched_at)) latest[k] = v.fetched_at
     }
@@ -107,7 +121,7 @@
       )
     },
   }
-  const sorted = $derived([...videos].sort(grouped ? sorters.fetched : sorters.newest))
+  const sorted = $derived([...listed].sort(grouped ? sorters.fetched : sorters.newest))
   const days = $derived([...new Set(sorted.map(fetchDay))]) // newest first when grouped
   const unit = $derived(grouped ? "days" : "videos") // what pages count
   const total = $derived(grouped ? days.length : sorted.length)
@@ -123,40 +137,72 @@
   const offPage = $derived(selected.filter((id) => !visible.some((v) => v.id === id)).length) // ticked, but not on this page
   function goToPage(n) {
     wantedPage = n
-    listTop?.scrollIntoView({ block: "start" })
+    if (videoList) videoList.scrollTop = 0
   }
   // "Recently fetched" groups: day, and day|channel. Folded until clicked.
   const toggle = (key) => (expanded[key] = !expanded[key])
   const chKey = (v) => fetchDay(v) + "|" + v.channel
   // ids in a group; key is a day ("2026-11-16") or a day|channel
   const groupIds = (key) =>
-    videos.filter((v) => fetchDay(v) === key || chKey(v) === key).map((v) => v.id)
+    listed.filter((v) => fetchDay(v) === key || chKey(v) === key).map((v) => v.id)
   function tickGroup(key, on) {
     const ids = groupIds(key)
     selected = on ? [...new Set([...selected, ...ids])] : selected.filter((id) => !ids.includes(id))
   }
   const counts = $derived.by(() => {
     const c = {}
-    for (const v of videos) for (const k of [fetchDay(v), chKey(v)]) c[k] = (c[k] || 0) + 1
+    for (const v of listed) for (const k of [fetchDay(v), chKey(v)]) c[k] = (c[k] || 0) + 1
     return c
   })
 
-  // export URL: the ticked videos, or everything matching the search if none ticked
+  // export URL: the ticked videos, or everything listed if none ticked ("old" ones have no text to leave out)
   const exportUrl = $derived(
     "/api/export?" +
       (selected.length
         ? `ids=${selected.join(",")}`
-        : `q=${encodeURIComponent(q)}`),
+        : `q=${encodeURIComponent(q)}${hide.irrelevant ? "&irrelevant=false" : ""}`),
   )
 
   const viewText = $derived(
     open ? { summary: open.summary, filtered: open.filtered_text, full: open.full_text }[viewMode] : "",
   )
 
+  // --- messages: small popups that go by themselves ---
+  let messages = $state() // the element they show in
+  const fail = (r, text = "Something went wrong") => toast.error(typeof r.detail === "string" ? r.detail : text)
+  const missing = { ai: "Summaries need an AI key", github: "Sending to GitHub needs a token", email: "Emails need Gmail" }
+  // is this set up? If not, say so, with a way to Settings
+  function ready(key) {
+    if (has[key]) return true
+    if (toast.getActiveToasts().some((t) => t.id === key)) return // already showing
+    toast.warning(missing[key], { id: key, duration: 4000, action: { label: "Add in Settings", onClick: () => ((showAdd = false), openSettings()) } })
+  }
+  // a problem stays until it is closed or fixed
+  $effect(() => {
+    const text = problem
+    if (!text || text === dismissed) toast.dismiss("problem")
+    else toast.warning(text, { id: "problem", duration: Infinity, closeButton: true, onDismiss: () => problem === text && (dismissed = text) })
+  })
+
+  // "rates | worsening | not given | Bloomberg" -> "rates · worsening · Bloomberg"
+  const readable = (item) => item.split(" | ").filter((part) => part.trim() && part.trim().toLowerCase() !== "not given").join(" · ") || item
+  // a free-form answer (Markdown) -> HTML. Only formatting gets through: no links, images, styles or scripts
+  const formatted = (text) => DOMPurify.sanitize(marked.parse(text, { breaks: true }), {
+    ALLOWED_TAGS: ["h1", "h2", "h3", "h4", "h5", "h6", "p", "br", "hr", "strong", "em", "del", "ul", "ol", "li", "blockquote", "code", "pre", "table", "thead", "tbody", "tr", "th", "td"],
+    ALLOWED_ATTR: [], ALLOW_DATA_ATTR: false, ALLOW_ARIA_ATTR: false,
+  })
+
   const getJson = async (url) => (await fetch(url)).json()
 
   async function loadVideos() {
     videos = await getJson(`/api/videos?q=${encodeURIComponent(q)}`)
+    untickHidden()
+  }
+
+  // a hidden video never stays ticked, so Delete and Copy can't touch it
+  function untickHidden() {
+    const ids = videos.filter(isHidden).map((v) => v.id)
+    selected = selected.filter((id) => !ids.includes(id))
   }
 
   // Job status and the saved log: every second while a job runs, every 30 s otherwise
@@ -190,12 +236,13 @@
   }
 
   async function summarize() {
+    if (!ready("ai")) return
     const res = await fetch("/api/summarize", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ids: selected, push: opts.videos.push }),
+      body: JSON.stringify({ ids: selected, push: opts.videos.push, email: opts.videos.email }),
     })
-    if (!res.ok) return alert((await res.json()).detail)
+    if (!res.ok) return fail(await res.json().catch(() => ({})))
     job = "summarize"
     poll()
   }
@@ -211,7 +258,7 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text: urlText, ...(channels ? opts.channels : opts.urls) }),
     })
-    if (!res.ok) return alert((await res.json()).detail)
+    if (!res.ok) return fail(await res.json().catch(() => ({})))
     job = channels ? "channels" : "urls"
     poll()
   }
@@ -230,16 +277,16 @@
   async function openSettings() {
     ;[settings, prompt] = await Promise.all([getJson("/api/settings"), getJson("/api/prompt")])
     resetForm()
-    keyMsg = {}
     showSettings = true
   }
 
   // boxes back to what is saved; never keeps a typed key
   function resetForm() {
-    aiKey = githubKey = editing = ""
+    aiKey = githubKey = mailPassword = editing = ""
     aiService = settings.service
     aiModels = settings.services.find((s) => s.id === aiService).models
     githubRepo = settings.repo
+    mailAddress = settings.address
   }
 
   function closeSettings() {
@@ -247,7 +294,7 @@
     resetForm()
   }
 
-  // save (body given) or remove a key; service: "github", "ai" (save) or the AI service's id (remove)
+  // save (body given) or remove a key; service: "github", "email", "ai" (save) or the AI service's id (remove)
   async function changeKey(service, body) {
     if (!body && !confirm("Remove this key from the app?")) return
     busy = service
@@ -259,7 +306,17 @@
       resetForm()
       poll() // switches the features that need the key on or off
     }
-    keyMsg = { service: service === "github" ? service : "ai", ok: res.ok, text: r.msg || (typeof r.detail === "string" ? r.detail : "Something went wrong") }
+    if (res.ok) toast.success(r.msg)
+    else fail(r)
+  }
+
+  async function testEmail() {
+    busy = "testEmail"
+    const res = await sendJson("/api/settings/email/test", "POST")
+    const r = await res.json().catch(() => ({}))
+    busy = ""
+    if (res.ok) toast.success(r.msg)
+    else fail(r)
   }
 
   // save the summary prompt; "" goes back to the default
@@ -270,8 +327,8 @@
     if (res.ok) {
       prompt = r
       editing = ""
-    }
-    keyMsg = { service: "prompt", ok: res.ok, text: res.ok ? "Saved. Used from the next summary." : typeof r.detail === "string" ? r.detail : "Not saved. The prompt is too long." }
+      toast.success("Saved. Used from the next summary.")
+    } else fail(r, "Not saved. The prompt is too long.")
   }
 
   async function loadSchedule() {
@@ -280,17 +337,15 @@
 
   async function updateSchedule(fields) {
     const res = await sendJson("/api/schedule", "PATCH", fields)
-    if (!res.ok) {
-      const { detail } = await res.json().catch(() => ({}))
-      alert(typeof detail === "string" ? detail : "Couldn't save the schedule")
-    }
+    if (!res.ok) fail(await res.json().catch(() => ({})), "Couldn't save the schedule")
     loadSchedule()
   }
 
   async function addChannels() {
     const r = await (await sendJson("/api/channels", "POST", { text: chText })).json()
-    chResult = `Added ${r.added} · already listed ${r.existing}` +
-      (r.rejected.length ? ` · not a channel ${r.rejected.length}: ${r.rejected.join(", ")}` : "")
+    const result = `Added ${r.added} · already listed ${r.existing}`
+    if (r.rejected.length) toast.warning(result, { description: `Not a channel: ${r.rejected.join(", ")}` })
+    else toast.success(result)
     if (!r.rejected.length) chText = ""
     chFilter = "" // so the new ones show
     loadChannels()
@@ -344,7 +399,21 @@
     viewMode = open.summary ? "summary" : "filtered"
   }
 
-  const showModal = (dialog) => dialog.showModal()
+  // open a popup; a click outside it closes it. The press must start outside too, so selecting text past the edge doesn't close it
+  function showModal(dialog) {
+    const outside = (e) => {
+      const b = dialog.getBoundingClientRect()
+      return e.target === dialog && (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom)
+    }
+    let pressed = false
+    dialog.addEventListener("pointerdown", (e) => (pressed = outside(e)))
+    dialog.addEventListener("click", (e) => pressed && outside(e) && dialog.close())
+    dialog.showModal()
+    // a popup covers and blocks the page, so messages move into it. Moved, not made again, or old ones would pop up again
+    const home = messages.parentElement
+    dialog.prepend(messages)
+    return { destroy: () => home.append(messages) }
+  }
 
   async function copy(text, key) {
     try {
@@ -361,7 +430,7 @@
       ta.setSelectionRange(0, text.length) // iPhone needs this to select everything
       const ok = document.execCommand("copy")
       ta.remove()
-      if (!ok) return alert("Copy failed. Try again.")
+      if (!ok) return toast.error("Copy failed. Try again.")
     }
     copied = key
     setTimeout(() => (copied = ""), 2000)
@@ -371,7 +440,7 @@
     busy = key
     const text = await (await fetch(exportUrl + extra)).text()
     busy = ""
-    if (!text) return alert("Nothing to copy (no summaries yet?)")
+    if (!text) return toast.warning("Nothing to copy (no summaries yet?)")
     copy(text, key)
   }
 
@@ -400,6 +469,13 @@
       : d.toDateString() === yesterday.toDateString() ? "yesterday"
       : d.toLocaleDateString("en-AU", { weekday: "short", day: "numeric", month: "short" })
     return `${day}, ${d.toLocaleTimeString("en-AU", { hour: "numeric", minute: "2-digit" })}`
+  }
+
+  // unix time -> "Tomorrow 10:00 am", in the given time zone
+  function dayTime(at, timeZone) {
+    const day = new Date(at * 1000), date = (d) => Date.parse(new Date(d).toLocaleDateString("sv", { timeZone })), days = Math.round((date(day) - date(Date.now())) / 864e5)
+    const name = { "-1": "Yesterday", 0: "Today", 1: "Tomorrow" }[days] ?? day.toLocaleDateString("en-AU", { timeZone, ...(Math.abs(days) < 7 ? { weekday: "short" } : { day: "numeric", month: "short" }) })
+    return `${name} ${day.toLocaleTimeString("en-AU", { timeZone, hour: "numeric", minute: "2-digit", hour12: true })}`
   }
 
   // "2026-12-29" -> "29 Dec", with the year if it isn't this year
@@ -434,16 +510,16 @@
   // colours are named in app.css: primary = actions, on or picked; destructive = delete or stop
   const link = "text-primary underline-offset-4 hover:underline"
   const tabBtn = "px-1 sm:px-3 data-active:text-primary!" // !: also while hovered
-  const picked = "border-primary/25 bg-primary/12 text-primary hover:bg-primary/20 hover:text-primary dark:border-primary/25 dark:bg-primary/12 dark:hover:bg-primary/20" // a chosen day or time
   const muted = "text-muted-foreground"
   const box = "whitespace-pre-wrap rounded-lg bg-muted p-3 text-sm overflow-auto"
-  const card = "flex flex-col gap-3 rounded-xl border bg-card p-3 sm:p-4" // the panels, and boxes in Settings
-  const tabBox = card + " h-110 flex-none md:h-84" // every tab is the same height, so the page doesn't jump
-  // My channels table. Phone: handle, number, tick, name, latest, menu. Wider: also relevant
+  // formatted text from a free-form answer
+  const prose = "space-y-3 [&_:is(h1,h2,h3,h4,h5,h6)]:font-semibold [&_h1]:text-base [&_h2]:text-base [&_ul]:list-disc [&_ol]:list-decimal [&_:is(ul,ol)]:space-y-1 [&_:is(ul,ol)]:pl-5 [&_blockquote]:border-l-2 [&_blockquote]:pl-3 [&_pre]:overflow-auto [&_:is(th,td)]:border [&_:is(th,td)]:px-2 [&_:is(th,td)]:py-1 [&_th]:text-left"
+  const card = "flex flex-col gap-3 rounded-xl border bg-card p-3 sm:p-4" // the panels, and the box in Settings
+  const tabBox = card + " min-h-0" // fills the rest of the screen, so every tab is the same height. Lists scroll inside
+  // Channels table. Phone: handle, number, tick, name, latest, menu. Wider: also relevant
   const chRow = "grid items-center gap-x-2 px-2 grid-cols-[1.75rem_1.25rem_1rem_minmax(0,1fr)_5.5rem_1.75rem] sm:grid-cols-[1.75rem_1.25rem_1rem_minmax(0,1fr)_5.5rem_4.5rem_1.75rem]"
   const chHead = `h-auto p-0 font-normal ${muted}`
   const chNum = `p-0 text-right tabular-nums ${muted}`
-  const setRow = "flex flex-auto shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 py-2" // one setting in Schedule
   const runBtn = "w-full sm:w-auto" // full width on a phone
   const check = "inline-flex items-center gap-2 text-sm whitespace-nowrap" // tick box with its label
   const logColors = {
@@ -464,37 +540,45 @@
   <span class="inline-block size-3 animate-spin rounded-full border-2 border-current border-t-transparent"></span>
 {/snippet}
 
-<!-- bottom of each Fetch tab: options for that kind of run only. o: the values, set: saves changed ones. Ones that can't work show as off,
-     but your choice is kept for when they can -->
-{#snippet runOptions(o, set, runButton)}
+<!-- bottom of the Channels tab and the Add videos popup: options for that kind of run only. o: the values, set: saves changed ones. Ones that can't work show as off,
+     but your choice is kept for when they can. Turning on one that needs a key says so -->
+{#snippet runOptions(o, set, runButton, note = "")}
   <div class="flex shrink-0 flex-wrap items-center justify-end gap-x-3 gap-y-2 border-t pt-3 sm:gap-x-4">
-    <span class="w-full sm:mr-auto sm:w-auto {muted}">These apply to this tab only</span>
+    {#if note}<span class="w-full sm:mr-auto sm:w-auto {muted}">{note}</span>{/if}
     <label class={check} title="Most new videos per run. 0 = no limit">Max new
       <Input type="number" min="0" class="w-14 sm:w-16" value={o.max_new}
         onchange={(e) => (e.target.value ? set({ max_new: Math.max(0, Math.round(+e.target.value)) }) : (e.target.value = o.max_new))} /></label>
-    <label class={check}><Checkbox disabled={!has.ai} bind:checked={() => !!o.summarize && has.ai, (on) => set({ summarize: on })} />Summarize</label>
-    {@render pushOption(o, set, !!o.summarize)}
-    {@render runButton?.()}
+    <label class={check}><Checkbox bind:checked={() => !!o.summarize && has.ai, (on) => (!on || ready("ai")) && set({ summarize: on })} />Summarize</label>
+    {@render sendOptions(o, set, !!o.summarize)}
+    <!-- on its own line, so the button is in the same place in both -->
+    <div class="flex w-full justify-end">{@render runButton()}</div>
   </div>
 {/snippet}
-{#snippet pushOption(o, set, summarizing)}
-  {@const can = summarizing && has.ai && has.github}
-  <label class="{check} {can ? '' : 'opacity-50'}"><Checkbox aria-label="Send to GitHub" disabled={!can} bind:checked={() => !!o.push && can, (on) => set({ push: on })} /><span><span class="hidden sm:inline">Send to{" "}</span>GitHub</span></label>
+{#snippet sendOptions(o, set, summarizing)}
+  {@const can = summarizing && has.ai}
+  <label class="{check} {can ? '' : 'opacity-50'}"><Checkbox aria-label="Send to GitHub" disabled={!can} bind:checked={() => !!o.push && can && has.github, (on) => (!on || ready("github")) && set({ push: on })} /><span><span class="hidden sm:inline">Send to{" "}</span>GitHub</span></label>
+  <label class="{check} {can ? '' : 'opacity-50'}" title="One email with all the new summaries"><Checkbox disabled={!can} bind:checked={() => !!o.email && can && has.email, (on) => (!on || ready("email")) && set({ email: on })} />Email me</label>
 {/snippet}
 
-<!-- one key in Settings: its status, the boxes to enter it (hidden behind "Change" once set), the last result, and any extra row (more) -->
-{#snippet keyBox(service, title, info, url, fields, body, ready, more)}
-  <div class="{card} text-sm">
-  <form class="space-y-2" onsubmit={(e) => (e.preventDefault(), changeKey(service, body()))}>
-    <div class="flex items-center gap-3">
-      <h3 class="flex-1 font-medium">{title}</h3>
-      {#if info.set}
-        <span class="text-success">✓ {info.name ?? "Set"}{info.end ? ` (…${info.end})` : ""}</span>
-        <Button variant="outline" size="sm" onclick={() => { const was = editing; resetForm(); keyMsg = {}; editing = was === service ? "" : service }}>{editing === service ? "Cancel" : "Change"}</Button>
-      {:else if url}
-        <a class={link} href={url} target="_blank" rel="noreferrer">Get a key</a>
-      {/if}
+<!-- one row in Settings, like shadcn's Item: title and description on the left, what is set and its button on the right -->
+{#snippet settingRow(title, about, status, name, toggle)}
+  <div class="flex items-center gap-3">
+    <div class="min-w-0 flex-1">
+      <h3 class="font-medium">{title}</h3>
+      <p class={muted}>{about}</p>
     </div>
+    {#if status}
+      <span class="shrink-0 {muted}">{status}</span>
+      <Button variant="outline" size="sm" aria-label="{editing === name ? 'Cancel' : 'Change'} {title}" onclick={toggle}>{editing === name ? "Cancel" : "Change"}</Button>
+    {/if}
+  </div>
+{/snippet}
+
+<!-- one key in Settings: its row, and the boxes to enter it (hidden behind "Change" once set) -->
+{#snippet keyBox(service, title, about, info, fields, body, ready)}
+  <form class="space-y-3" onsubmit={(e) => (e.preventDefault(), changeKey(service, body()))}>
+    {@render settingRow(title, about, info.set && `${info.name ?? "On"}${info.end ? ` (…${info.end})` : ""}`, service,
+      () => { const was = editing; resetForm(); editing = was === service ? "" : service })}
     {#if !info.set || editing === service}
       {@render fields()}
       <div class="flex items-center justify-between">
@@ -503,21 +587,15 @@
           <Button variant="destructive" onclick={() => changeKey(service === "ai" ? aiService : service)}>Remove key</Button>
         {/if}
       </div>
-    {/if}
-    {#if keyMsg.service === service}
-      <p role="status" class={keyMsg.ok ? "text-success" : "text-destructive"}>{keyMsg.text}</p>
+    {:else if service === "email"}
+      <Button variant="outline" size="sm" disabled={busy === "testEmail"} onclick={testEmail}>{#if busy === "testEmail"}{@render spinner()} Sending…{:else}Send test email{/if}</Button>
     {/if}
   </form>
-  {@render more?.()}
-  </div>
 {/snippet}
 
 {#snippet aiFields()}
   {#if !chosen.set}
-    <p class={muted}>
-      A key lets the app use an AI service to write your summaries. Not sure which to choose? Gemini has a free plan.
-      Press <b>Get a key</b>, sign in, create a key, then paste it here and save.
-    </p>
+    <p class={muted}>Not sure which to pick? Gemini has a free plan.</p>
   {/if}
   <!-- a typed key is cleared when the service changes, so it can't be sent to the wrong one -->
   <NativeSelect class="w-full" aria-label="AI service" bind:value={aiService} onchange={() => ((aiKey = ""), (aiModels = chosen.models))}>
@@ -528,19 +606,16 @@
     <a class={link} href={chosen.get_key} target="_blank" rel="noreferrer">Get a key</a>
   </div>
   <label class="flex items-center gap-3">Model <Input class="flex-1" autocapitalize="off" bind:value={aiModels} /></label>
-  <p class={muted}>Add a comma and a second model as a backup if the first is busy. Saving makes a tiny test summary with each.</p>
+  <p class={muted}>Add a backup model after a comma. Saving runs a tiny test on each.</p>
 {/snippet}
 {#snippet promptBox()}
-  <div class="space-y-2 border-t pt-3">
-    <div class="flex items-center gap-3">
-      <h3 class="flex-1 font-medium">Summary prompt</h3>
-      <span class={muted}>{prompt.own ? "Yours" : "Default"}</span>
-      <Button variant="outline" size="sm" onclick={() => ((promptText = prompt.text), (keyMsg = {}), (editing = editing === "prompt" ? "" : "prompt"))}>{editing === "prompt" ? "Cancel" : "Change"}</Button>
-    </div>
+  <div class="space-y-3">
+    {@render settingRow("Summary prompt", "What the AI looks for in each video.", prompt.own ? "Yours" : "Default", "prompt",
+      () => ((promptText = prompt.text), (editing = editing === "prompt" ? "" : "prompt")))}
     {#if editing === "prompt"}
       <p class={muted}>
-        Tell the AI what you want from each video. Each line under "Fields:" becomes a section of the summary, e.g. <code>- key_points: up to 5 main points</code>.
-        Keep the two "relevan…" lines: they decide which summaries go to GitHub.
+        Each line under "Fields:" becomes a section. Without "Fields:", the AI's answer is shown as written.
+        A "relevant" field decides what gets sent. Without it, everything is.
       </p>
       <Textarea class="h-80" aria-label="Summary prompt" maxlength="10000" bind:value={promptText} />
       <div class="flex items-center justify-between">
@@ -550,76 +625,171 @@
         {/if}
       </div>
     {/if}
-    {#if keyMsg.service === "prompt"}
-      <p role="status" class={keyMsg.ok ? "text-success" : "text-destructive"}>{keyMsg.text}</p>
-    {/if}
   </div>
 {/snippet}
 {#snippet githubFields()}
-  <p class={muted}>
-    Mainly so an AI assistant can read your summaries: connect it to this repo, and you don't have to copy and paste them.
-    A private repo also gets a daily backup of your summaries, channels, prompt and schedule. Skip this if you only read summaries here.
-  </p>
+  <p class={muted}>An AI assistant can then read your summaries there. A private repo also gets a daily backup.</p>
   <ol class="list-decimal space-y-1 pl-5">
-    <li><a class={link} href="https://github.com/new?name=yt-summaries&visibility=private" target="_blank" rel="noreferrer">Create a private repo</a> (needs a free GitHub account).</li>
+    <li><a class={link} href="https://github.com/new?name=yt-summaries&visibility=private" target="_blank" rel="noreferrer">Create a private repo</a>.</li>
     <li>
       <a class={link} href="https://github.com/settings/personal-access-tokens/new?name=YT+Transcripts&contents=write&expires_in=366" target="_blank" rel="noreferrer">Create a token</a>.
-      Choose <b>Only select repositories</b>, pick that repo, then <b>Generate token</b>. The rest is filled in.
+      Choose <b>Only select repositories</b>, pick that repo, then <b>Generate token</b>.
     </li>
-    <li>Paste both here and save. The app adds a small test file to check it works.</li>
+    <li>Paste both here and save. This adds a small test file to the repo.</li>
   </ol>
   <Input aria-label="GitHub repo" placeholder="Repo name or link, e.g. you/yt-summaries" autocapitalize="off" bind:value={githubRepo} />
   <Input type="password" autocomplete="off" aria-label="GitHub token" placeholder="Paste your GitHub token" bind:value={githubKey} />
-  <p class={muted}>The token lasts up to a year. The app tells you when it stops working.</p>
+  <p class={muted}>The token lasts up to a year.</p>
+{/snippet}
+{#snippet emailFields()}
+  <ol class="list-decimal space-y-1 pl-5">
+    <li><a class={link} href="https://myaccount.google.com/signinoptions/two-step-verification" target="_blank" rel="noreferrer">Turn on 2-Step Verification</a>.</li>
+    <li><a class={link} href="https://myaccount.google.com/apppasswords" target="_blank" rel="noreferrer">Make an app password</a> and paste it here.</li>
+  </ol>
+  <Input type="email" autocomplete="off" aria-label="Gmail address" placeholder="Gmail address" bind:value={mailAddress} />
+  <Input type="password" autocomplete="off" aria-label="App password" placeholder="App password (16 letters)" bind:value={mailPassword} />
 {/snippet}
 
-<main class="mx-auto my-6 max-w-4xl space-y-4 px-4 font-sans">
+<!-- exactly as tall as the screen: the open tab takes what's left. min-h: a very low window scrolls instead -->
+<main class="mx-auto flex h-dvh min-h-140 max-w-4xl flex-col gap-4 p-4 font-sans">
   <div class="flex items-center justify-between">
     <h1 class="text-xl font-bold">YT Transcripts</h1>
     <Button variant="ghost" size="icon" class="size-10 {muted}" title="Settings" aria-label="Settings" onclick={openSettings}><SettingsIcon class="size-5" /></Button>
   </div>
 
-  {#if problem && problem !== dismissed}
-    <div role="alert" class="flex items-start gap-3 rounded-xl bg-warning/12 py-2 pr-2 pl-4 text-sm text-warning">
-      <p class="min-w-0 flex-1 py-1 break-words">⚠ {problem}</p>
-      <Button variant="ghost" size="icon-sm" title="Hide" onclick={() => (dismissed = problem)}><X /></Button>
-    </div>
-  {/if}
-
-  <section class="space-y-3">
-    {#if !has.ai || !has.github}
-      <p class="text-sm {muted}">
-        {has.ai ? "" : "Summaries need an AI key. "}{has.github ? "" : "Sending to GitHub needs a token. "}
-        <button class={link} onclick={openSettings}>Add in Settings</button>. Fetching and copying work without them.
-      </p>
-    {/if}
-    <Tabs.Root bind:value={tab}>
+  <section class="flex min-h-0 flex-1 flex-col gap-3">
+    <Tabs.Root class="min-h-0 flex-1" bind:value={tab}>
       <div class="flex flex-wrap items-center justify-between gap-2">
-      <Tabs.List class="w-full sm:w-fit">
-        <Tabs.Trigger value="urls" class={tabBtn}>Paste URLs</Tabs.Trigger>
-        <Tabs.Trigger value="channels" class={tabBtn}>My channels</Tabs.Trigger>
-        <Tabs.Trigger value="schedule" class={tabBtn}>
-          Schedule
-          {#if schedule?.enabled}<span class="size-1.5 rounded-full bg-primary" title="On"></span>{/if}
-        </Tabs.Trigger>
-        <Tabs.Trigger value="log" class={tabBtn}>
-          Log
-          {#if running}<span class="size-1.5 animate-pulse rounded-full bg-primary" title="Working"></span>
-          {:else if newError}<span class="size-1.5 rounded-full bg-destructive" title="Something went wrong"></span>{/if}
-        </Tabs.Trigger>
+      <Tabs.List>
+        <!-- the main tab: an icon, and bold bright text even when another tab is open -->
+        <Tabs.Trigger value="videos" class="{tabBtn} font-bold not-data-active:text-foreground!"><ListVideo />Videos</Tabs.Trigger>
+        <Tabs.Trigger value="channels" class={tabBtn}>Channels</Tabs.Trigger>
       </Tabs.List>
-      <!-- here so it can be reached from every tab -->
-      {#if running}<Button variant="destructive" size="sm" class="ml-auto" onclick={stopFetch}>{@render spinner()} Stop</Button>{/if}
+      <!-- apart from the rest: it's about the app, not your videos. Stop is here so it can be reached from every tab -->
+      <div class="ml-auto flex items-center gap-2">
+        {#if running}<Button variant="destructive" size="sm" onclick={stopFetch}>{@render spinner()} Stop</Button>{/if}
+        <Tabs.List>
+          <Tabs.Trigger value="log" class={tabBtn}>
+            Log
+            {#if running}<span class="size-1.5 animate-pulse rounded-full bg-primary" title="Working"></span>
+            {:else if newError}<span class="size-1.5 rounded-full bg-destructive" title="Something went wrong"></span>{/if}
+          </Tabs.Trigger>
+        </Tabs.List>
+      </div>
       </div>
 
-      <Tabs.Content value="urls" class={tabBox}>
-        <div class="flex min-h-0 flex-1 flex-col gap-2 sm:flex-row sm:items-end">
-          <Textarea class="min-h-0 flex-1 resize-none sm:h-full" bind:value={urlText} placeholder="Channel / playlist / video URLs, any format" />
-          <Button class={runBtn} onclick={() => startFetch()} disabled={running || !urlText.trim()}
-            >{#if job === "urls"}{@render spinner()} Fetching…{:else}Fetch{/if}</Button
-          >
+      <Tabs.Content value="videos" class={tabBox}>
+        <!-- find or add videos. Order and what to hide share one menu, like Todoist's Display -->
+        <div class="flex shrink-0 gap-2">
+          <Input class="flex-1" placeholder="Search videos" bind:value={q} oninput={() => ((wantedPage = 1), loadVideos())} />
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger>
+              {#snippet child({ props })}
+                <Button {...props} variant="outline" aria-label="Display">
+                  <SlidersHorizontal /><span class="hidden sm:inline">Display</span>
+                  {#if hide.old || hide.irrelevant}<span class="size-1.5 rounded-full bg-primary" title="Some videos are hidden"></span>{/if}
+                </Button>
+              {/snippet}
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Content align="end" class="w-52">
+              <DropdownMenu.Label>Order</DropdownMenu.Label>
+              <DropdownMenu.RadioGroup bind:value={() => sortBy, (by) => ((sortBy = by), (wantedPage = 1))}>
+                <DropdownMenu.RadioItem value="newest">Newest</DropdownMenu.RadioItem>
+                <DropdownMenu.RadioItem value="day">By day fetched</DropdownMenu.RadioItem>
+                <DropdownMenu.RadioItem value="channel">By day and channel</DropdownMenu.RadioItem>
+              </DropdownMenu.RadioGroup>
+              <DropdownMenu.Separator />
+              <DropdownMenu.Label>Hide</DropdownMenu.Label>
+              {#each [["old", "Old", isOld], ["irrelevant", "Irrelevant", isIrrelevant]] as [kind, name, is] (kind)}
+                <DropdownMenu.CheckboxItem bind:checked={() => hide[kind], (on) => ((hide[kind] = on), (wantedPage = 1), untickHidden())}>
+                  {name} <span class={muted}>{videos.filter(is).length}</span>
+                </DropdownMenu.CheckboxItem>
+              {/each}
+            </DropdownMenu.Content>
+          </DropdownMenu.Root>
+          <Button onclick={() => (showAdd = true)}><Plus />Add videos</Button>
         </div>
-        {@render runOptions(opts.urls, (v) => Object.assign(opts.urls, v))}
+        <!-- act on the ticked videos; with none ticked, the copy buttons take everything listed -->
+        <div class="flex min-h-8 shrink-0 flex-wrap items-center gap-x-4 gap-y-2">
+          <label class="{check} {muted}">
+            <Checkbox bind:checked={() => visible.length > 0 && visible.every((v) => selected.includes(v.id)), toggleAll} />
+            {selected.length ? `${selected.length} selected${offPage ? `, ${offPage} not on this page` : ""}` : `Select all ${visible.length} on this page`}
+          </label>
+          {#if offPage}<Button variant="ghost" size="sm" onclick={() => (selected = [])}>Clear</Button>{/if}
+          {#if selected.length}
+            <Button variant="destructive" class="ml-auto sm:order-last sm:ml-0" onclick={() => deleteVideos(selected)}>Delete</Button>
+          {/if}
+          <div class="flex w-full flex-wrap gap-2 sm:ml-auto sm:w-auto">
+            {#if selected.length || job === "summarize"}
+              <Button onclick={summarize} disabled={running}
+                >{#if job === "summarize"}{@render spinner()} Summarizing…{:else}Summarize{/if}</Button
+              >
+            {/if}
+            {#if selected.length}{@render sendOptions(opts.videos, (v) => Object.assign(opts.videos, v), true)}{/if}
+            <Button variant="ghost" onclick={() => copyAll("summaries", "&summaries=true")} disabled={busy === "summaries"}
+              >{#if busy === "summaries"}{@render spinner()}{/if}{copied === "summaries" ? "Copied ✓" : "Copy summaries"}</Button
+            >
+            <Button variant="ghost" onclick={() => copyAll("copy")} disabled={busy === "copy"}
+              >{#if busy === "copy"}{@render spinner()}{/if}{copied === "copy" ? "Copied ✓" : "Copy text"}</Button
+            >
+          </div>
+        </div>
+        <ul class="min-h-0 flex-1 overflow-auto border-y *:border-b" bind:this={videoList}>
+          {#each visible as v, i (v.id)}
+            {@const day = fetchDay(v)}
+            {@const ch = chKey(v)}
+            {@const prev = visible[i - 1]}
+            {#if grouped && (!prev || fetchDay(prev) !== day)}
+              <li class="flex items-center gap-2 py-2.5">
+                <Checkbox bind:checked={() => groupIds(day).every((id) => selected.includes(id)), (on) => tickGroup(day, on)} />
+                <button class="flex-1 text-left text-sm font-semibold {muted}" onclick={() => toggle(day)}
+                  >{expanded[day] ? "▾" : "▸"} Fetched {day} ({counts[day]})</button
+                >
+              </li>
+            {/if}
+            {#if grouped && byChannel && expanded[day] && (!prev || chKey(prev) !== ch)}
+              <li class="flex items-center gap-2 py-2.5 pl-5">
+                <Checkbox bind:checked={() => groupIds(ch).every((id) => selected.includes(id)), (on) => tickGroup(ch, on)} />
+                <button class="flex-1 text-left text-sm font-medium" onclick={() => toggle(ch)}
+                  >{expanded[ch] ? "▾" : "▸"} {v.channel || "(unknown channel)"} ({counts[ch]})</button
+                >
+              </li>
+            {/if}
+            {#if !grouped || (expanded[day] && (!byChannel || expanded[ch]))}
+            <li class="flex items-start gap-2 py-2 {grouped ? (byChannel ? 'pl-10' : 'pl-5') : ''}">
+              <Checkbox class="mt-0.5" aria-label="Select {v.title}" bind:checked={() => selected.includes(v.id), (on) => (selected = on ? [...selected, v.id] : selected.filter((id) => id !== v.id))} />
+              <div class="min-w-0 flex-1">
+                <button
+                  class="block text-left text-sm font-medium text-primary hover:underline disabled:text-muted-foreground disabled:no-underline"
+                  onclick={() => view(v.id)}
+                  disabled={v.status !== "ok"}>{v.title}</button
+                >
+                <div class="text-xs {muted}">
+                  {v.upload_date} · {v.channel}{v.status === "ok" ? "" : ` · ${v.status.replace("_", " ")}`}{v.summarized ? " · ✓ summary" : ""}{v.relevant === 0 ? " · irrelevant" : ""}
+                </div>
+              </div>
+            </li>
+            {/if}
+          {:else}
+            <li class="py-6 text-center text-sm {muted}">{videos.length ? "All hidden. Change it in Display" : "No videos found"}</li>
+          {/each}
+        </ul>
+        {#if total > pageSizes[unit][0]}
+          <div class="flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 text-sm {muted}">
+            {#key unit}
+              <NativeSelect aria-label="{unit} per page" bind:value={() => perPage[unit], (n) => { perPage[unit] = n; wantedPage = 1 }}>
+                {#each pageSizes[unit] as n (n)}<option value={n}>{n} {unit} per page</option>{/each}
+              </NativeSelect>
+            {/key}
+            <Pagination.Root class="mx-0 w-auto" count={total} perPage={perPage[unit]} bind:page={() => page, goToPage}>
+              <Pagination.Content>
+                <Pagination.Item><Pagination.Previous class="h-10 min-w-10" /></Pagination.Item>
+                <Pagination.Item class="px-2 tabular-nums">{grouped ? "Days " : ""}{from + 1}–{to} of {total}</Pagination.Item>
+                <Pagination.Item><Pagination.Next class="h-10 min-w-10" /></Pagination.Item>
+              </Pagination.Content>
+            </Pagination.Root>
+          </div>
+        {/if}
       </Tabs.Content>
 
       <Tabs.Content value="channels" class={tabBox}>
@@ -651,13 +821,13 @@
             </Table.Header>
             <tbody
               class="block"
-              aria-label="My channels"
+              aria-label="Channels"
               use:dragHandleZone={{ items: chShown, dragDisabled: !!chFind, flipDurationMs: 150, dropTargetStyle: {}, zoneTabIndex: -1 }}
               onconsider={(e) => ((dragging = true), (channels = e.detail.items))}
               onfinalize={(e) => ((dragging = false), (channels = e.detail.items), saveMove(e.detail.info.id))}
             >
             {#each chShown as c (c.id)}
-              <tr class="{chRow} group h-9 border-b bg-card text-sm last:border-0 hover:bg-muted" aria-label={c.name || c.url} animate:flip={{ duration: 150 }}>
+              <tr class="{chRow} group h-9 border-b bg-card text-sm hover:bg-muted" aria-label={c.name || c.url} animate:flip={{ duration: 150 }}>
                 <Table.Cell class="p-0">
                   <!-- hidden while filtering: a place among only some rows means nothing -->
                   <span use:dragHandle class="flex h-9 items-center justify-center {muted} {chFind ? 'invisible' : ''}" title="Drag to reorder. Top channels are fetched first" aria-label="Move {c.name || c.url}">
@@ -699,65 +869,56 @@
           <Textarea class="max-h-20 min-h-8 flex-1 resize-none py-1" rows="1" bind:value={chText} placeholder="Add channel links / @handles" />
           <Button variant="outline" onclick={addChannels} disabled={!chText.trim()}>Add</Button>
         </div>
-        {#if chResult}<p class={muted}>{chResult}</p>{/if}
         {#snippet fetchChannels()}
           <div class="flex w-full flex-col items-center gap-x-3 gap-y-1 sm:w-auto sm:flex-row">
             {#if lastFetch}<span class="text-xs {muted}">{lastFetch.name === "run_failed" ? "Last fetch had a problem" : "Last fetched"} {whenText(lastFetch.time)}</span>{/if}
-            <Button class={runBtn} onclick={() => startFetch(true)} disabled={running}
-              >{#if job === "channels"}{@render spinner()} Fetching…{:else}Fetch my channels{/if}</Button
-            >
+            <div class="flex w-full items-center gap-2 sm:w-auto">
+              <!-- the schedule: same design as in the job search app, beside the button it presses for you. Seven equal days in one row, and every row ends at the same edges -->
+              <Popover.Root onOpenChange={(open) => open && loadSchedule()}>
+                <Popover.Trigger>
+                  {#snippet child({ props })}<Button {...props} variant="outline" size="icon" aria-label="Fetch schedule" title="Fetch schedule"><CalendarClock /></Button>{/snippet}
+                </Popover.Trigger>
+                <Popover.Portal>
+                  <Popover.Content side="top" align="end" sideOffset={6} collisionPadding={12} class="z-50 max-h-(--bits-popover-content-available-height) w-80 max-w-[calc(100vw-1.5rem)] space-y-2 overflow-auto rounded-xl border bg-popover p-3 font-sans text-sm shadow-lg outline-none">
+                    {#if schedule}
+                      <div class="flex items-center justify-between gap-3">
+                        <p class="text-base font-semibold">{!schedule.enabled ? "The schedule is off" : schedule.next_at ? `Next run ${dayTime(schedule.next_at, schedule.timezone)}` : schedule.days ? "Pick a time" : "Pick at least one day"}</p>
+                        <Switch aria-label="Run on a schedule" title={schedule.enabled ? "Turn off" : "Turn on"} bind:checked={() => !!schedule.enabled, (enabled) => updateSchedule({ enabled })} />
+                      </div>
+                      <div class="grid gap-2">
+                        <div class="grid grid-cols-7 gap-1">
+                          {#each ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] as name, n}
+                            {@const on = schedule.days.includes(n)}
+                            <Button variant={on ? "default" : "outline"} size="sm" class="w-full min-w-0 px-0 {on ? "bg-clip-border" : "text-muted-foreground hover:bg-transparent dark:hover:bg-transparent"}" title={on ? `Don't run on ${name}` : `Run on ${name}`} aria-pressed={on} onclick={() => updateSchedule({ days: on ? schedule.days.replace(n, "") : schedule.days + n })}>{name}</Button>
+                          {/each}
+                        </div>
+                        <Input type="time" class="w-full" aria-label="Time" value={schedule.times[0] ?? ""} onchange={(e) => e.target.value && updateSchedule({ times: [e.target.value] })} />
+                        <select class="h-8 w-full min-w-0 rounded-lg border border-input bg-card px-2 outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50" title="Timezone" aria-label="Timezone" value={schedule.timezone} onchange={(e) => updateSchedule({ timezone: e.target.value })}>
+                          {#each timezones as zone}<option value={zone}>{zone.replaceAll("_", " ")}</option>{/each}
+                          {#if !timezones.includes(schedule.timezone)}<option value={schedule.timezone}>{schedule.timezone}</option>{/if}
+                        </select>
+                      </div>
+                      <!-- what a scheduled run does: name on the left, control on the right, like the first row -->
+                      {@const can = !!schedule.summarize && has.ai}
+                      <div class="grid gap-1 border-t pt-2 *:flex *:h-8 *:items-center *:justify-between">
+                        <label title="Most new videos per run. 0 = no limit">Max new
+                          <Input type="number" min="0" class="w-16" value={schedule.max_new}
+                            onchange={(e) => (e.target.value ? updateSchedule({ max_new: Math.max(0, Math.round(+e.target.value)) }) : (e.target.value = schedule.max_new))} /></label>
+                        <label>Summarize <Switch bind:checked={() => !!schedule.summarize && has.ai, (on) => (!on || ready("ai")) && updateSchedule({ summarize: on })} /></label>
+                        <label>Send to GitHub <Switch disabled={!can} bind:checked={() => !!schedule.push && can && has.github, (on) => (!on || ready("github")) && updateSchedule({ push: on })} /></label>
+                        <label title="One email with all the new summaries">Email me <Switch disabled={!can} bind:checked={() => !!schedule.email && can && has.email, (on) => (!on || ready("email")) && updateSchedule({ email: on })} /></label>
+                      </div>
+                    {/if}
+                  </Popover.Content>
+                </Popover.Portal>
+              </Popover.Root>
+              <Button class="flex-1" onclick={() => startFetch(true)} disabled={running}
+                >{#if job === "channels"}{@render spinner()} Fetching…{:else}Fetch channels{/if}</Button
+              >
+            </div>
           </div>
         {/snippet}
-        {@render runOptions(opts.channels, (v) => Object.assign(opts.channels, v), fetchChannels)}
-      </Tabs.Content>
-
-      <!-- a list of settings: label left, control right; the rows share the height. Scrolls if there are many times -->
-      <Tabs.Content value="schedule" class={tabBox}>
-        {#if schedule}
-          {@const dim = schedule.enabled ? "" : "*:opacity-50"}
-          <div class="-my-2 flex min-h-0 flex-1 flex-col divide-y overflow-auto">
-          <label class={setRow}>
-            <span>
-              <span class="font-medium">Fetch my channels automatically</span>
-              <span class="block {muted}">{!schedule.enabled ? "Off" : schedule.next ? `Next: ${schedule.next}` : "Pick a day and time"}</span>
-            </span>
-            <Switch aria-label="Fetch my channels automatically" bind:checked={() => !!schedule.enabled, (on) => updateSchedule({ enabled: on })} />
-          </label>
-          <div class="{setRow} {dim}">
-            <span class="hidden sm:inline">Days</span>
-            <div class="flex w-full gap-1 sm:w-auto">
-              {#each ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] as day, n}
-                {@const on = schedule.days.includes(n)}
-                <Button variant="outline" aria-pressed={on} class="flex-1 px-0 sm:w-12 sm:flex-none {on ? picked : muted}"
-                  onclick={() => updateSchedule({ days: on ? schedule.days.replace(n, "") : schedule.days + n })}>{day}</Button>
-              {/each}
-            </div>
-          </div>
-          <div class="{setRow} {dim}">
-            <span class="hidden sm:inline">Times</span>
-            <div class="flex flex-1 flex-wrap items-center gap-2 sm:justify-end">
-              {#each schedule.times as t (t)}
-                <span class="inline-flex h-8 items-center rounded-lg bg-primary/12 pl-2.5 font-medium text-primary">{t}
-                  <Button variant="ghost" size="icon-sm" class="hover:text-destructive" title="Remove {t}" onclick={() => updateSchedule({ times: schedule.times.filter((x) => x !== t) })}><X /></Button></span>
-              {/each}
-              <form class="flex items-center gap-2" onsubmit={async (e) => (e.preventDefault(), await updateSchedule({ times: [...schedule.times, newTime] }), (newTime = ""))}>
-                <Input type="time" class="w-auto" aria-label="Time to add" bind:value={newTime} />
-                <Button type="submit" variant="outline" disabled={!newTime}>Add time</Button>
-              </form>
-            </div>
-            {#if schedule.times.length > 4}
-              <p class="w-full text-warning">More than 4 runs a day makes a YouTube block more likely.</p>
-            {/if}
-          </div>
-          <div class="{setRow} {dim}">
-            <span>Timezone</span>
-            <NativeSelect class="w-52" aria-label="Timezone" value={schedule.timezone} onchange={(e) => updateSchedule({ timezone: e.target.value })}>
-              {#each timezones as tz}<option value={tz}>{tz.replaceAll("_", " ")}</option>{/each}
-            </NativeSelect>
-          </div>
-          </div>
-          {@render runOptions(schedule, updateSchedule)}
-        {/if}
+        {@render runOptions(opts.channels, (v) => Object.assign(opts.channels, v), fetchChannels, "These apply to this tab only")}
       </Tabs.Content>
 
       <Tabs.Content value="log" class={tabBox}>
@@ -777,98 +938,29 @@
     </Tabs.Root>
   </section>
 
-  <section class={card} aria-label="Videos">
-    <!-- find videos -->
-    <div class="flex gap-2">
-      <Input class="flex-1" placeholder="Search videos" bind:value={q} oninput={() => ((wantedPage = 1), loadVideos())} />
-      <NativeSelect aria-label="List order" bind:value={sortBy} onchange={() => (wantedPage = 1)}>
-        <option value="newest">Newest</option>
-        <option value="day">By day fetched</option>
-        <option value="channel">By day and channel</option>
-      </NativeSelect>
-    </div>
-    <!-- act on the ticked videos; with none ticked, the copy buttons take everything listed -->
-    <div class="flex min-h-8 scroll-mt-4 flex-wrap items-center gap-x-4 gap-y-2" bind:this={listTop}>
-      <label class="{check} {muted}">
-        <Checkbox bind:checked={() => visible.length > 0 && visible.every((v) => selected.includes(v.id)), toggleAll} />
-        {selected.length ? `${selected.length} selected${offPage ? `, ${offPage} not on this page` : ""}` : `Select all ${visible.length} on this page`}
-      </label>
-      {#if offPage}<Button variant="ghost" size="sm" onclick={() => (selected = [])}>Clear</Button>{/if}
-      {#if selected.length}
-        <Button variant="destructive" class="ml-auto sm:order-last sm:ml-0" onclick={() => deleteVideos(selected)}>Delete</Button>
-      {/if}
-      <div class="flex w-full flex-wrap gap-2 sm:ml-auto sm:w-auto">
-        {#if selected.length || job === "summarize"}
-          <Button onclick={summarize} disabled={running || !has.ai}
-            >{#if job === "summarize"}{@render spinner()} Summarizing…{:else}Summarize{has.ai ? "" : " (needs AI key)"}{/if}</Button
-          >
-        {/if}
-        {#if selected.length}{@render pushOption(opts.videos, (v) => Object.assign(opts.videos, v), true)}{/if}
-        <Button variant="outline" onclick={() => copyAll("summaries", "&summaries=true")} disabled={busy === "summaries"}
-          >{#if busy === "summaries"}{@render spinner()}{/if}{copied === "summaries" ? "Copied ✓" : "Copy summaries"}</Button
-        >
-        <Button variant="outline" onclick={() => copyAll("copy")} disabled={busy === "copy"}
-          >{#if busy === "copy"}{@render spinner()}{/if}{copied === "copy" ? "Copied ✓" : "Copy text"}</Button
-        >
+  <!-- where messages show; showModal moves it into an open popup. Top: clear of the Fetch buttons -->
+  <div class="absolute" bind:this={messages}><Toaster position="top-center" duration={8000} /></div>
+
+  {#if showAdd}
+    <dialog
+      use:showModal
+      onclose={() => (showAdd = false)}
+      aria-label="Add videos"
+      class="m-auto max-h-[85dvh] w-[calc(100%-2rem)] max-w-xl space-y-4 overflow-auto rounded-xl border bg-background p-4 text-foreground backdrop:bg-black/50"
+    >
+      <div class="flex items-center justify-between">
+        <h2 class="font-semibold">Add videos</h2>
+        <Button variant="ghost" size="icon-sm" title="Close" onclick={() => (showAdd = false)}><X /></Button>
       </div>
-    </div>
-    <ul class="divide-y border-t">
-      {#each visible as v, i (v.id)}
-        {@const day = fetchDay(v)}
-        {@const ch = chKey(v)}
-        {@const prev = visible[i - 1]}
-        {#if grouped && (!prev || fetchDay(prev) !== day)}
-          <li class="flex items-center gap-2 py-2.5">
-            <Checkbox bind:checked={() => groupIds(day).every((id) => selected.includes(id)), (on) => tickGroup(day, on)} />
-            <button class="flex-1 text-left text-sm font-semibold {muted}" onclick={() => toggle(day)}
-              >{expanded[day] ? "▾" : "▸"} Fetched {day} ({counts[day]})</button
-            >
-          </li>
-        {/if}
-        {#if grouped && byChannel && expanded[day] && (!prev || chKey(prev) !== ch)}
-          <li class="flex items-center gap-2 py-2.5 pl-5">
-            <Checkbox bind:checked={() => groupIds(ch).every((id) => selected.includes(id)), (on) => tickGroup(ch, on)} />
-            <button class="flex-1 text-left text-sm font-medium" onclick={() => toggle(ch)}
-              >{expanded[ch] ? "▾" : "▸"} {v.channel || "(unknown channel)"} ({counts[ch]})</button
-            >
-          </li>
-        {/if}
-        {#if !grouped || (expanded[day] && (!byChannel || expanded[ch]))}
-        <li class="flex items-start gap-2 py-2 {grouped ? (byChannel ? 'pl-10' : 'pl-5') : ''}">
-          <Checkbox class="mt-0.5" aria-label="Select {v.title}" bind:checked={() => selected.includes(v.id), (on) => (selected = on ? [...selected, v.id] : selected.filter((id) => id !== v.id))} />
-          <div class="min-w-0 flex-1">
-            <button
-              class="block text-left text-sm font-medium text-primary hover:underline disabled:text-muted-foreground disabled:no-underline"
-              onclick={() => view(v.id)}
-              disabled={v.status !== "ok"}>{v.title}</button
-            >
-            <div class="text-xs {muted}">
-              {v.upload_date} · {v.channel}{v.status === "ok" ? "" : ` · ${v.status.replace("_", " ")}`}{v.summarized ? " · ✓ summary" : ""}{v.relevant === 0 ? " · irrelevant" : ""}
-            </div>
-          </div>
-        </li>
-        {/if}
-      {:else}
-        <li class="py-6 text-center text-sm {muted}">No videos found</li>
-      {/each}
-    </ul>
-    {#if total > pageSizes[unit][0]}
-      <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 text-sm {muted}">
-        {#key unit}
-          <NativeSelect aria-label="{unit} per page" bind:value={() => perPage[unit], (n) => { perPage[unit] = n; wantedPage = 1 }}>
-            {#each pageSizes[unit] as n (n)}<option value={n}>{n} {unit} per page</option>{/each}
-          </NativeSelect>
-        {/key}
-        <Pagination.Root class="mx-0 w-auto" count={total} perPage={perPage[unit]} bind:page={() => page, goToPage}>
-          <Pagination.Content>
-            <Pagination.Item><Pagination.Previous class="h-10 min-w-10" /></Pagination.Item>
-            <Pagination.Item class="px-2 tabular-nums">{grouped ? "Days " : ""}{from + 1}–{to} of {total}</Pagination.Item>
-            <Pagination.Item><Pagination.Next class="h-10 min-w-10" /></Pagination.Item>
-          </Pagination.Content>
-        </Pagination.Root>
-      </div>
-    {/if}
-  </section>
+      <Textarea autofocus class="h-48 resize-none" aria-label="Video links" bind:value={urlText} placeholder="Channel / playlist / video links, any format" />
+      {#snippet fetchUrls()}
+        <Button class={runBtn} onclick={() => startFetch()} disabled={running || !urlText.trim()}
+          >{#if job === "urls"}{@render spinner()} Fetching…{:else}Fetch videos{/if}</Button
+        >
+      {/snippet}
+      {@render runOptions(opts.urls, (v) => Object.assign(opts.urls, v), fetchUrls)}
+    </dialog>
+  {/if}
 
   {#if showSettings}
     <dialog
@@ -882,40 +974,34 @@
         <Button variant="ghost" size="icon-sm" title="Close" onclick={closeSettings}><X /></Button>
       </div>
 
-      <!-- how this copy is really set up -->
-      {#if settings.local_only}
-        <p class="rounded-lg bg-success/12 p-3 text-sm text-success">✓ Only this computer can open the app.</p>
-      {:else}
-        <p class="rounded-lg bg-warning/12 p-3 text-sm text-warning">
-          ⚠ Anyone on your Wi-Fi can open this app and change these keys. Only use it on Wi-Fi you trust.
-        </p>
-      {/if}
+      <!-- who can open this copy, as it is really set up -->
+      <p class="rounded-lg p-3 text-sm {settings.local_only ? 'bg-success/12 text-success' : 'bg-warning/12 text-warning'}">
+        {settings.local_only ? "Only this computer can open this app." : "Anyone on your Wi-Fi can open this app and change its keys."}
+        Never open it to the internet.
+      </p>
 
-      {@render keyBox("ai", "AI for summaries", settings.services.find((s) => s.id === settings.service), "", aiFields, () => ({ service: aiService, key: aiKey, models: aiModels }), aiKey.trim() || chosen.set, promptBox)}
-      {@render keyBox("github", "GitHub upload (optional)", settings.github, "", githubFields, () => ({ key: githubKey, repo: githubRepo }), githubKey.trim() && githubRepo.trim())}
+      <div class="{card} text-sm *:not-first:border-t *:not-first:pt-3">
+        {@render keyBox("ai", "AI for summaries", "Use a key just for this app, with a spending limit.", settings.services.find((s) => s.id === settings.service), aiFields, () => ({ service: aiService, key: aiKey, models: aiModels }), aiKey.trim() || chosen.set)}
+        {@render promptBox()}
+        {@render keyBox("github", "GitHub upload", "Optional. Use a private repo, or anyone can read your summaries.", settings.github, githubFields, () => ({ key: githubKey, repo: githubRepo }), githubKey.trim() && githubRepo.trim())}
+        <!-- Gmail set up the same way as in the job search app; test button as in Uptime Kuma's notification settings -->
+        {@render keyBox("email", "Email summaries", "Optional. Sent from your Gmail to itself.", settings.email, emailFields, () => ({ address: mailAddress, password: mailPassword }), mailAddress.trim() && mailPassword.trim())}
+      </div>
 
-      <div class="space-y-2 text-sm">
-        <h3 class="font-medium">Stay safe</h3>
-        <ul class="list-disc space-y-1 pl-5">
-          <li>Use a new key just for this app. If you pay for the AI service, set a spending limit: a stolen key can cost you money.</li>
-          <li>Keep your GitHub repo private, or anyone can read your summaries.</li>
-          <li>Never open this app to the internet. Strangers could delete your videos and use your keys.</li>
+      <details class="text-sm {muted}">
+        <summary class="cursor-pointer">Keys and privacy</summary>
+        <ul class="mt-2 list-disc space-y-1 pl-5">
+          <li>Keys are saved unencrypted on the computer running this app.</li>
+          <li>Each key is only sent to its own service.</li>
+          <li>Your AI service gets full transcripts. Some train on them, mostly on free plans.</li>
           <li>Key stolen? Delete it where you made it, then save a new one here.</li>
         </ul>
-        <details>
-          <summary class="cursor-pointer {muted}">Where do my keys and videos go?</summary>
-          <ul class="mt-1 list-disc space-y-1 pl-5 {muted}">
-            <li>Keys stay in a file on the computer running this app. The file isn't encrypted.</li>
-            <li>Each key is only sent to the service it belongs to.</li>
-            <li>To make a summary, the full transcript is sent to the AI service you chose. Some may use it to improve their products, most often on free plans. Check the one you choose.</li>
-          </ul>
-        </details>
-      </div>
+      </details>
     </dialog>
   {/if}
 
   {#if open}
-    <!-- popup over the page; Esc closes it too -->
+    <!-- popup over the page; Esc or a click outside closes it too -->
     <dialog
       use:showModal
       onclose={() => (open = null)}
@@ -936,7 +1022,25 @@
           <Button onclick={() => copy(viewText, "view")}>{copied === "view" ? "Copied ✓" : "Copy"}</Button>
           <Button variant="destructive" class="ml-auto" onclick={() => deleteVideos([open.id])}>Delete</Button>
         </div>
-        <pre class="{box} min-h-0 flex-1">{viewText}</pre>
+        {#if viewMode === "summary"}
+          <!-- headings and bullets, like Recall's summaries. Copy still gives the plain text -->
+          <div class="min-h-0 flex-1 space-y-4 overflow-auto rounded-lg bg-muted p-4 text-sm leading-relaxed">
+            <div class={muted}>
+              <p>{open.channel} · {open.upload_date}</p>
+              {#if open.reason || !open.relevant}<p>{open.relevant ? "Relevant" : "Irrelevant"}{open.reason ? `: ${open.reason}` : ""}</p>{/if}
+            </div>
+            {#if open.free}<div class={prose}>{@html formatted(open.free)}</div>{/if}
+            {#each open.sections as [label, items]}
+              <section>
+                <h3 class="font-semibold">{label}</h3>
+                {#if items.length === 1}<p>{readable(items[0])}</p>
+                {:else}<ul class="list-disc space-y-1 pl-5">{#each items as item}<li>{readable(item)}</li>{/each}</ul>{/if}
+              </section>
+            {/each}
+          </div>
+        {:else}
+          <pre class="{box} min-h-0 flex-1">{viewText}</pre>
+        {/if}
       </div>
     </dialog>
   {/if}

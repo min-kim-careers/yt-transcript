@@ -14,7 +14,7 @@ It runs unattended on a Debian mini PC.
 
 ```
 schedule > new videos from saved channels (yt-dlp) > transcript > SQLite
-         > AI summary as JSON, with a relevant / not relevant flag
+         > AI summary as JSON, with a relevant / not relevant flag if your prompt asks for one
          > relevant summaries > one text file per run in a GitHub repo
 ```
 
@@ -39,7 +39,7 @@ Each summary has fixed fields. You can rewrite the prompt in Settings, and its f
 
 **YouTube labels some translated captions as originals.** The app goes by the video's own language, then prefers captions written by a person over automatic ones. It supports Korean and English.
 
-**Nobody is watching when it breaks.** A failed run shows a banner in the app. The database is backed up daily. yt-dlp is updated weekly, and the old version is put back if the new one doesn't load.
+**Nobody is watching when it breaks.** A failed run shows a message in the app. The database is backed up daily. yt-dlp is updated weekly, and the old version is put back if the new one doesn't load.
 
 ## What I tried and dropped
 
@@ -65,7 +65,7 @@ cd yt-transcript
 docker compose -f compose.dev.yml up -d
 ```
 
-Open http://localhost:5173. The first start takes a few minutes. Add an AI key in **Settings** to get summaries (Gemini, OpenAI, Claude or OpenRouter). GitHub is optional.
+Open http://localhost:5173. The first start takes a few minutes. Add an AI key in **Settings** to get summaries (Gemini, OpenAI, Claude or OpenRouter). GitHub and email (through your own Gmail) are optional.
 
 To stop it, run `docker compose -f compose.dev.yml down`. Your data is kept.
 
@@ -97,7 +97,7 @@ What you had before is saved in `backups/` first. After restoring `app-data.json
 
 **Protected:** The app never shows a full key. A key is only sent to the service it belongs to, over HTTPS. Requests from other websites are refused, and only YouTube links are fetched.
 
-**Not protected:** `.env`, `secrets.json`, `transcripts.db` and `backups/` are not encrypted. Full transcripts go to the AI service you choose, and some may use them to improve their products, most often on free plans. Summaries and error logs go to your GitHub repo if you set one up. Make it private.
+**Not protected:** `.env`, `secrets.json`, `transcripts.db` and `backups/` are not encrypted. Full transcripts go to the AI service you choose, and some may use them to improve their products, most often on free plans. Summaries and error logs go to your GitHub repo if you set one up. Make it private. A Gmail app password opens the whole mailbox, so a separate Gmail account is safer.
 
 </details>
 

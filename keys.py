@@ -17,7 +17,7 @@ def is_saved(name):
 
 
 def get(name):
-    """name: e.g. GEMINI_API_KEY, GITHUB_TOKEN, SUMMARIES_REPO, or AI_SERVICE (chosen in Settings). "" if not set."""
+    """name: e.g. GEMINI_API_KEY, GITHUB_TOKEN, SUMMARIES_REPO, GMAIL_ADDRESS, GMAIL_PASSWORD, or AI_SERVICE (chosen in Settings). "" if not set."""
     return _saved().get(name) or os.environ.get(name, "")
 
 
