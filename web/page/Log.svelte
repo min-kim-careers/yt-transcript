@@ -4,8 +4,8 @@
   import { Button } from "$lib/ui/button"
   import Check from "@lucide/svelte/icons/check"
   import Copy from "@lucide/svelte/icons/copy"
-  import { box, muted, tabBox } from "./state/text.js"
-  import { app, clearLog, copy } from "./state/app.svelte.js"
+  import { box, muted, tabBox } from "../state/text.js"
+  import { app, clearLog, copy } from "../state/app.svelte.js"
   import { spinner } from "./parts.svelte"
 
   const logTime = (l) => new Date(l.time * 1000).toLocaleString("sv")

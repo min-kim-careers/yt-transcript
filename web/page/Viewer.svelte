@@ -5,9 +5,9 @@
   import { Button } from "$lib/ui/button"
   import { NativeSelect } from "$lib/ui/native-select"
   import X from "@lucide/svelte/icons/x"
-  import { box, muted } from "./state/text.js"
-  import { app, copy, showModal } from "./state/app.svelte.js"
-  import { library, deleteVideos } from "./state/library.svelte.js"
+  import { box, muted } from "../state/text.js"
+  import { app, copy, showModal } from "../state/app.svelte.js"
+  import { library, deleteVideos } from "../state/library.svelte.js"
 
   // "rates | worsening | not given | Bloomberg" -> "rates · worsening · Bloomberg"
   const readable = (item) => item.split(" | ").filter((part) => part.trim() && part.trim().toLowerCase() !== "not given").join(" · ") || item

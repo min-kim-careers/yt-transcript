@@ -5,9 +5,9 @@
   import { NativeSelect } from "$lib/ui/native-select"
   import { Textarea } from "$lib/ui/textarea"
   import X from "@lucide/svelte/icons/x"
-  import { card, muted } from "./state/text.js"
-  import { app, showModal } from "./state/app.svelte.js"
-  import { prefs, changeKey, closeSettings, resetForm, savePrompt, testEmail } from "./state/prefs.svelte.js"
+  import { card, muted } from "../state/text.js"
+  import { app, showModal } from "../state/app.svelte.js"
+  import { prefs, changeKey, closeSettings, resetForm, savePrompt, testEmail } from "../state/prefs.svelte.js"
   import { spinner } from "./parts.svelte"
 
   const link = "text-primary underline-offset-4 hover:underline"

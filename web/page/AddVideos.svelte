@@ -3,8 +3,8 @@
   import { Button } from "$lib/ui/button"
   import { Textarea } from "$lib/ui/textarea"
   import X from "@lucide/svelte/icons/x"
-  import { app, showModal, startFetch } from "./state/app.svelte.js"
-  import { library } from "./state/library.svelte.js"
+  import { app, showModal, startFetch } from "../state/app.svelte.js"
+  import { library } from "../state/library.svelte.js"
   import { runOptions, spinner } from "./parts.svelte"
 
   const runBtn = "w-full sm:w-auto" // full width on a phone

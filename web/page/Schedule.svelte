@@ -5,9 +5,9 @@
   import { Input } from "$lib/ui/input"
   import { Switch } from "$lib/ui/switch"
   import CalendarClock from "@lucide/svelte/icons/calendar-clock"
-  import { dayTime } from "./state/text.js"
-  import { app, ready } from "./state/app.svelte.js"
-  import { sources, loadSchedule, timezones, updateSchedule } from "./state/sources.svelte.js"
+  import { dayTime } from "../state/text.js"
+  import { app, ready } from "../state/app.svelte.js"
+  import { sources, loadSchedule, timezones, updateSchedule } from "../state/sources.svelte.js"
 </script>
 
 <!-- the schedule: same design as in the job search app, beside the button it presses for you. Seven equal days in one row, and every row ends at the same edges -->

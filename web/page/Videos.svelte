@@ -9,9 +9,9 @@
   import { NativeSelect } from "$lib/ui/native-select"
   import Plus from "@lucide/svelte/icons/plus"
   import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal"
-  import { check, fetchDay, muted, tabBox } from "./state/text.js"
-  import { app, summarize } from "./state/app.svelte.js"
-  import { library, chKey, copyAll, deleteVideos, goToPage, groupIds, isIrrelevant, isOld, loadVideos, pageSizes, tickGroup, toggle, toggleAll, untickHidden, view } from "./state/library.svelte.js"
+  import { check, fetchDay, muted, tabBox } from "../state/text.js"
+  import { app, summarize } from "../state/app.svelte.js"
+  import { library, chKey, copyAll, deleteVideos, goToPage, groupIds, isIrrelevant, isOld, loadVideos, pageSizes, tickGroup, toggle, toggleAll, untickHidden, view } from "../state/library.svelte.js"
   import { sendOptions, spinner } from "./parts.svelte"
 </script>
 

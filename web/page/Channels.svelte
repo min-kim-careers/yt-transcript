@@ -14,9 +14,9 @@
   import GripVertical from "@lucide/svelte/icons/grip-vertical"
   import MoveVertical from "@lucide/svelte/icons/move-vertical"
   import Schedule from "./Schedule.svelte"
-  import { muted, shortAge, shortDate, tabBox } from "./state/text.js"
-  import { app, startFetch } from "./state/app.svelte.js"
-  import { sources, addChannels, moveToEnd, removeChannel, removeSelected, saveMove, stopPicking, switchAll, updateChannel } from "./state/sources.svelte.js"
+  import { muted, shortAge, shortDate, tabBox } from "../state/text.js"
+  import { app, startFetch } from "../state/app.svelte.js"
+  import { sources, addChannels, moveToEnd, removeChannel, removeSelected, saveMove, stopPicking, switchAll, updateChannel } from "../state/sources.svelte.js"
   import { runOptions, spinner } from "./parts.svelte"
 
   // unix time -> "today, 12:00 pm", "yesterday, 12:00 pm" or "Tue 29 Dec, 12:00 pm", in this browser's time zone

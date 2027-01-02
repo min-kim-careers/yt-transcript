@@ -2,8 +2,8 @@
   // Small pieces of the page that more than one file draws
   import { Checkbox } from "$lib/ui/checkbox"
   import { Input } from "$lib/ui/input"
-  import { check, muted } from "./state/text.js"
-  import { app, ready } from "./state/app.svelte.js"
+  import { check, muted } from "../state/text.js"
+  import { app, ready } from "../state/app.svelte.js"
 
   export { runOptions, sendOptions, spinner }
 </script>
